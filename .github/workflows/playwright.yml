@@ -20,14 +20,19 @@ concurrency:
 
 jobs:
   e2e:
-    name: e2e (${{ matrix.browser }})
+    name: e2e (${{ matrix.browser }} ${{ matrix.repeat }})
     runs-on: ubuntu-24.04
 
     # One project per run until Elixir 1.21: elixir-lang/elixir#15820
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, firefox]
+        # Trial: four firefox samples per run, one chromium.
+        browser: [firefox]
+        repeat: [1, 2, 3, 4]
+        include:
+          - browser: chromium
+            repeat: 1
 
     env:
       MIX_ENV: "e2e"
@@ -80,7 +85,7 @@ jobs:
         shell: bash
         run: |
           # Both runs annotate: a test passing on the rerun is flaky.
-          f="--formatter ExUnit.CLIFormatter --formatter Playwright.Test.GitHubFormatter"
+          f="--formatter ExUnit.CLIFormatter --formatter Playwright.Test.GitHubFormatter --formatter Voyager.E2E.TimingFormatter"
           # A rerun that finds no failures after a failed run must fail the job.
           retry() {
             mix e2e --failed $f 2>&1 | tee retry.log; s=${PIPESTATUS[0]}
@@ -96,7 +101,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: test-results-${{ matrix.browser }}
+          name: test-results-${{ matrix.browser }}-${{ matrix.repeat }}
           path: test-results/
           retention-days: 7
           if-no-files-found: ignore
