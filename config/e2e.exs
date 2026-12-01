@@ -28,7 +28,8 @@ config :phoenix, :plug_init_mode, :runtime
 
 config :playwright, :test,
   base_url: "http://localhost:4001",
-  trace: :retain_on_failure
+  trace: :retain_on_failure,
+  capture_stdout: false
 
 # CI: four workers.
 if System.get_env("CI"), do: config(:playwright, :test, workers: 4)
