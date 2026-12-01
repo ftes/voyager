@@ -62,7 +62,7 @@ defmodule Voyager.MixProject do
       {:mox, "~> 1.2", only: :test},
       {:playwright,
        github: "ftes/playwright_ex",
-       ref: "abd35a1ae9820a0513687132f552790fdb884265",
+       ref: "d471a7938e74ddf036e16d123b18787d201aa0c6",
        only: [:dev, :e2e]},
       {:esbuild, "~> 0.10", runtime: Mix.env() == :dev},
       {:lazy_html, ">= 0.1.0", only: :test},
