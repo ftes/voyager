@@ -25,23 +25,28 @@ import { LiveSocket } from 'phoenix_live_view';
 import { hooks as colocatedHooks } from 'phoenix-colocated/voyager';
 import topbar from '../vendor/topbar';
 import SupervisionTree from './hooks/supervision_tree';
-import Tooltip from './hooks/tooltip';
+import Tooltip, { syncTooltipContent } from './hooks/tooltip';
+import ChartTip from './hooks/chart_tip';
 import { toggleSidebar } from './sidebar';
 import NumberStepper from './hooks/number_stepper';
 import DetailsPanelResize from './hooks/details_panel_resize';
 import TableSettings from './hooks/table_settings';
+import CodeEditor from './hooks/code_editor';
 
 const csrfToken = document
   .querySelector("meta[name='csrf-token']")
   .getAttribute('content');
 const liveSocket = new LiveSocket('/live', Socket, {
   params: () => ({ _csrf_token: csrfToken, _history_length: history.length }),
+  dom: { onBeforeElUpdated: syncTooltipContent },
   hooks: {
     SupervisionTree,
     Tooltip,
+    ChartTip,
     NumberStepper,
     DetailsPanelResize,
     TableSettings,
+    CodeEditor,
     ...colocatedHooks,
   },
 });

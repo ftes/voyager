@@ -238,7 +238,7 @@ defmodule VoyagerWeb.Components.ProcessInfoComponents do
   @doc """
   A term inspector with a copy button.
 
-  The button copies the term in full (`VoyagerWeb.TermFormatter.copy_string/2`)
+  The button copies the term in full (`Voyager.TermFormatter.copy_string/2`)
   from a hidden element, not the collapsed-and-windowed tree the user sees. The
   term is already truncated on the remote before it reaches here, so copying it
   fully is bounded by that same truncation; elided subterms copy as their
@@ -251,6 +251,11 @@ defmodule VoyagerWeb.Components.ProcessInfoComponents do
   attr :class, :any, default: nil
   attr :label, :string, default: "Copy term"
 
+  attr :size, :atom,
+    default: :md,
+    values: [:md, :sm],
+    doc: "the button's size; `:sm` keeps a one-line `text-xs` term's height"
+
   def copyable_term(assigns) do
     ~H"""
     <div class="group/term flex min-w-0 items-start gap-1">
@@ -261,7 +266,11 @@ defmodule VoyagerWeb.Components.ProcessInfoComponents do
         target={"##{@id}-copy-source"}
         icon_only
         label={@label}
-        class="text-base-content/40 shrink-0 opacity-0 transition-opacity group-hover/term:opacity-100 hover:text-base-content focus-visible:opacity-100"
+        size={@size}
+        class={[
+          "text-base-content/40 shrink-0 opacity-0 transition-opacity group-hover/term:opacity-100 hover:text-base-content focus-visible:opacity-100",
+          @size == :sm && "-my-1"
+        ]}
       />
     </div>
     """

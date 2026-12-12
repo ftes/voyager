@@ -16,8 +16,10 @@ defmodule Voyager.Application do
       Voyager.Telemetry,
       {Phoenix.PubSub, name: Voyager.PubSub},
       {Task.Supervisor, name: Voyager.TaskSupervisor},
+      Voyager.MatchSpec.Bounded,
       Voyager.ProxyEpmd.TunnelRegistry,
       Voyager.NodeSession,
+      Voyager.Services.DemoNode,
       Voyager.Services.Tracer.Supervisor,
       Voyager.Services.ModuleCatalog,
       {ElixirKit.PubSub, connect: elixirkit_pubsub || :ignore, on_exit: fn -> System.stop() end},
@@ -27,6 +29,7 @@ defmodule Voyager.Application do
       VoyagerWeb.Endpoint,
       Voyager.Services.UsedRequestStates,
       Voyager.MCP,
+      Voyager.Services.McpAgents,
       {Voyager.Services.TrayStatus, native?: elixirkit_pubsub != nil},
       {Task, fn -> if elixirkit_pubsub, do: ElixirKit.PubSub.broadcast("messages", "ready") end}
     ]

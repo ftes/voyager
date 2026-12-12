@@ -12,6 +12,7 @@ defmodule Voyager.MCP.Tools.ConnectTest do
   alias Voyager.NodeSession.Connectors.Ssh, as: SshConnector
   alias Voyager.Schemas.Connection
   alias Voyager.Schemas.SshConnection
+  alias Voyager.Services.DemoNode
   alias Voyager.Test.SshKeys
   alias Voyager.Test.SshServer
 
@@ -33,8 +34,8 @@ defmodule Voyager.MCP.Tools.ConnectTest do
       %{} |> execute() |> assert_error()
     end
 
-    test "needs both SSH user and host" do
-      %{"node_name" => "app@10.0.0.5", "ssh_host" => "gw"} |> execute() |> assert_error()
+    test "needs an SSH host for an SSH user" do
+      %{"node_name" => "app@10.0.0.5", "ssh_user" => "u"} |> execute() |> assert_error()
     end
 
     test "refuses SSH without the proxy epmd module" do
@@ -95,6 +96,35 @@ defmodule Voyager.MCP.Tools.ConnectTest do
       assert %{"status" => "connected"} = args |> execute() |> run()
       args |> Map.put("ssh_port", 2222) |> execute() |> assert_error()
       args |> Map.put("epmd_port", 14_369) |> execute() |> assert_error()
+    end
+  end
+
+  describe "the demo node" do
+    test "connects a started demo without saving it" do
+      Mox.set_mox_global()
+      Mox.stub_with(Voyager.ErpcMock, Voyager.Erpc.Impl)
+      on_exit(fn -> if Node.alive?(), do: :net_kernel.stop() end)
+      start_demo_node!()
+      {:ok, _params} = DemoNode.start(:mcp)
+
+      assert %{"status" => "connected", "node" => "voyager_demo@127.0.0.1"} =
+               %{"node_name" => "voyager_demo@127.0.0.1"} |> execute() |> run()
+
+      assert %NodeSession.Session{node_name: "voyager_demo@127.0.0.1"} = NodeSession.current()
+      assert Repo.all(Connection) == []
+
+      :ok = NodeSession.disconnect()
+    end
+
+    test "points at start_demo with no demo running, without opening Voyager" do
+      start_demo_node!()
+      Process.register(self(), ElixirKit.PubSub)
+
+      assert {:reply, %Response{isError: true, content: [%{"text" => message}]}, %Frame{}} =
+               execute(%{"node_name" => "voyager_demo@127.0.0.1"})
+
+      assert message =~ "`start_demo`"
+      refute_received {:"$gen_cast", {:broadcast, "messages", _}}
     end
   end
 
@@ -243,6 +273,38 @@ defmodule Voyager.MCP.Tools.ConnectTest do
 
       assert_received {:"$gen_cast", {:broadcast, "messages", path}}
       assert path == "open:/?mode=ssh&connection=#{conn.id}"
+    end
+
+    test "opens the SSH form without the SSH user for the user to fill in" do
+      enable_proxy_epmd(%{})
+      Process.register(self(), ElixirKit.PubSub)
+
+      assert %{"status" => "awaiting_user", "message" => message} =
+               %{"node_name" => "app@10.0.0.5", "ssh_host" => "gw"} |> execute() |> run()
+
+      assert message =~ "list_connections"
+      assert_received {:"$gen_cast", {:broadcast, "messages", "open:" <> path}}
+
+      query = path |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+      assert %{"mode" => "ssh", "node_name" => "app@10.0.0.5", "ssh_host" => "gw"} = query
+      refute Map.has_key?(query, "ssh_user")
+    end
+
+    test "opens the SSH form without the node name for the user to fill in" do
+      enable_proxy_epmd(%{})
+      insert!(%SshConnection{ssh_user: "deploy", ssh_host: "gw", node_name: "app@10.0.0.5"})
+      Process.register(self(), ElixirKit.PubSub)
+
+      assert %{"status" => "awaiting_user", "message" => message} =
+               %{"ssh_user" => "deploy", "ssh_host" => "gw"} |> execute() |> run()
+
+      assert message =~ "gw"
+      assert_received {:"$gen_cast", {:broadcast, "messages", "open:" <> path}}
+
+      query = path |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+      assert %{"mode" => "ssh", "ssh_user" => "deploy", "ssh_host" => "gw"} = query
+      refute Map.has_key?(query, "node_name")
+      refute Map.has_key?(query, "connection")
     end
 
     test "returns a URL to open when no desktop shell is attached" do

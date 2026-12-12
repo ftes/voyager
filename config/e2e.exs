@@ -12,6 +12,9 @@ config :voyager, :vault_key, <<0::256>>
 
 config :voyager, :distribution_suffix, "_e2e"
 
+# Port 1 refuses the connection, so e2e runs never reach the live website.
+config :voyager, :survey_url, "http://127.0.0.1:1/api/survey"
+
 # Skip the first-launch onboarding modal so it doesn't block interactions.
 config :voyager, :terms_accepted, true
 
@@ -25,3 +28,10 @@ config :voyager, :rate_limiter_config, %{
 
 config :logger, level: :warning
 config :phoenix, :plug_init_mode, :runtime
+
+config :playwright, :test,
+  base_url: "http://localhost:4001",
+  trace: :retain_on_failure
+
+# CI: four workers.
+if System.get_env("CI"), do: config(:playwright, :test, workers: 4)

@@ -12,6 +12,8 @@ config :voyager, Voyager.Repo,
 
 config :voyager, Voyager.MCP, enabled: false
 
+config :voyager, :coding_agents_home, Path.expand("../tmp/coding_agents_home", __DIR__)
+
 config :voyager, :global_known_hosts_path, Path.expand("../tmp/ssh_known_hosts", __DIR__)
 
 config :voyager, VoyagerWeb.Endpoint,
@@ -44,3 +46,5 @@ config :voyager, :rate_limiter_config, %{
 }
 
 config :voyager, :min_fetch_ms, 0
+
+config :voyager, :survey_req_options, plug: {Req.Test, Voyager.Services.Survey}

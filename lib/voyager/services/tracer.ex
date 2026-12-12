@@ -13,9 +13,14 @@ defmodule Voyager.Services.Tracer do
   replaced, nil for the first. The configured, started and stopped entries and the
   newest trace and dropped entries are kept in memory while a session is unsaved;
   saved sessions are read from the database. Broadcasts on `topic/0` are
-  `{:session_activated, session}`, `{:session_closed, id}` and
-  `{:session_entries, session, entries}` with the entries just appended, oldest first.
-  `session_topic/0` carries only `{:session_updated, session | nil}` alongside each of those.
+  `{:session_activated, session}`, `{:session_closed, id}` (id nil when the Tracer restarts),
+  `{:session_deleted, id}` for a saved session that was not active, `{:session_written, id}`
+  once the Writer saves entries of a session that is no longer active,
+  `{:session_entries, session, entries}` with the entries just appended, oldest first, or
+  none when only a saved session's `bytes` or `storage_limit` changed, and
+  `{:storage_limit_changed, mb}` once the storage limit is saved.
+  `session_topic/0` carries only `{:session_updated, session | nil}`, alongside each of those
+  but the last.
 
   A session created with `save: true` gets a `Voyager.Schemas.TraceSession` row and
   every entry is handed to `Writer` as it is appended; `load/1` makes it active again later.
@@ -30,14 +35,19 @@ defmodule Voyager.Services.Tracer do
   alias Voyager.Agent
   alias Voyager.Queries.TraceEntries, as: TraceEntryQueries
   alias Voyager.Queries.TraceSessions, as: TraceSessionQueries
+  alias Voyager.Services.TermSyntax
   alias Voyager.Services.Tracer.Config
   alias Voyager.Services.Tracer.Entry
   alias Voyager.Services.Tracer.MemoryLog
+  alias Voyager.Services.Tracer.Overview
   alias Voyager.Services.Tracer.Run
   alias Voyager.Services.Tracer.Search
   alias Voyager.Services.Tracer.Session
+  alias Voyager.Services.Tracer.Summary
   alias Voyager.Services.Tracer.Writer
   alias Voyager.Settings
+
+  require Logger
 
   @topic "tracing"
   @session_topic "tracing:session"
@@ -61,6 +71,12 @@ defmodule Voyager.Services.Tracer do
           | :node_down
           | {:tracer_down, term()}
 
+  @type call :: %{
+          call_event: Entry.t() | nil,
+          outcome: Entry.t() | nil,
+          config: Config.t() | nil
+        }
+
   defstruct session: nil, run: nil, log: %MemoryLog{}
 
   @typep state :: %__MODULE__{
@@ -70,9 +86,16 @@ defmodule Voyager.Services.Tracer do
          }
 
   defguardp is_session_change(request)
-            when request == :close or
-                   (is_tuple(request) and
-                      elem(request, 0) in [:create, :create_and_start, :load, :configure, :start])
+            when is_tuple(request) and
+                   elem(request, 0) in [
+                     :create,
+                     :create_configured,
+                     :create_and_start,
+                     :load,
+                     :close,
+                     :configure,
+                     :start
+                   ]
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -89,16 +112,38 @@ defmodule Voyager.Services.Tracer do
     do: GenServer.call(__MODULE__, {:create, origin, Keyword.get(opts, :save, false)})
 
   @doc """
-  Replaces the active session with a new, unsaved one tracing `node` with `attrs`, started.
-  On any failure the previous session stays active. Returns `{:error, :busy}` while one runs.
+  Replaces the active session with a new one set to trace `node` with `attrs`, not started;
+  unsaved unless `save: true`. Selected pids are resolved on `node` in the caller. On any
+  failure the previous session stays active. Returns `{:error, :busy}` while one runs.
   """
-  @spec create_and_start(node(), map(), origin()) ::
+  @spec create_configured(node(), map(), origin(), save: boolean()) ::
           {:ok, Session.t()} | {:error, :busy | Ecto.Changeset.t() | term()}
-  def create_and_start(node, attrs, origin) when origin in [:ui, :mcp] do
+  def create_configured(node, attrs, origin, opts) when origin in [:ui, :mcp] do
+    with {:ok, config} <- attrs |> Config.changeset() |> Ecto.Changeset.apply_action(:validate),
+         {:ok, _pids} <- resolve_pids(node, config) do
+      save = Keyword.get(opts, :save, false)
+      GenServer.call(__MODULE__, {:create_configured, origin, save, node, config})
+    end
+  end
+
+  @doc """
+  Replaces the active session with a new one tracing `node` with `attrs`, started; unsaved
+  unless `save: true`. On any failure the previous session stays active.
+  Returns `{:error, :busy}` while one runs.
+  """
+  @spec create_and_start(node(), map(), origin(), save: boolean()) ::
+          {:ok, Session.t()} | {:error, :busy | Ecto.Changeset.t() | term()}
+  def create_and_start(node, attrs, origin, opts \\ []) when origin in [:ui, :mcp] do
     with {:ok, config} <- attrs |> Config.changeset() |> Ecto.Changeset.apply_action(:validate),
          {:ok, pids} <- resolve_pids(node, config) do
       args = Config.to_agent(config, pids)
-      GenServer.call(__MODULE__, {:create_and_start, origin, node, config, args}, @call_timeout)
+      save = Keyword.get(opts, :save, false)
+
+      GenServer.call(
+        __MODULE__,
+        {:create_and_start, origin, save, node, config, args},
+        @call_timeout
+      )
     else
       {:error, %Ecto.Changeset{}} = error -> error
       {:error, reason} -> start_failed(reason, origin)
@@ -106,46 +151,71 @@ defmodule Voyager.Services.Tracer do
   end
 
   @doc """
-  Makes saved session `id` active, with its config and counts.
-  Returns `{:error, :busy}` while the active session runs.
+  Makes saved session `id` active, with its config and counts. Its trace summaries are read
+  in the caller. Returns `{:error, :busy}` while the active session runs.
   """
   @spec load(pos_integer()) :: {:ok, Session.t()} | {:error, :busy | :not_found}
-  def load(id) when is_integer(id), do: GenServer.call(__MODULE__, {:load, id})
-
-  @doc "Deletes saved session `id` and its entries, unloading it if active; the running one is refused."
-  @spec delete(pos_integer()) ::
-          {:ok, Voyager.Schemas.TraceSession.t()} | {:error, :busy | :not_found}
-  def delete(id) when is_integer(id), do: GenServer.call(__MODULE__, {:delete, id})
-
-  @doc "Closes the active session. Returns `{:error, :busy}` while it runs."
-  @spec close() :: :ok | {:error, :busy}
-  def close, do: GenServer.call(__MODULE__, :close)
+  def load(id) when is_integer(id) do
+    if match?(%Session{status: :running}, active()) do
+      {:error, :busy}
+    else
+      Writer.flush()
+      GenServer.call(__MODULE__, {:load, id, TraceEntryQueries.summaries(id)}, @call_timeout)
+    end
+  end
 
   @doc """
-  Sets the active session to trace `node` with `attrs` (see `Config`).
-  Selected pids are resolved on `node` in the caller. Returns `{:error, :busy}` while it runs.
+  Deletes saved session `id` and its entries, unloading it if active; the running one is
+  refused. Its pending entries are written in the caller first.
   """
-  @spec configure(node(), map(), origin()) ::
-          {:ok, Session.t()} | {:error, :no_session | :busy | Ecto.Changeset.t() | term()}
-  def configure(node, attrs, origin) when origin in [:ui, :mcp] do
+  @spec delete(pos_integer()) ::
+          {:ok, Voyager.Schemas.TraceSession.t()}
+          | {:error, :busy | :not_found | Ecto.Changeset.t()}
+  def delete(id) when is_integer(id) do
+    Writer.flush()
+    GenServer.call(__MODULE__, {:delete, id})
+  end
+
+  @doc """
+  Closes the active session. Returns `{:error, :busy}` while it runs, and `{:error, :changed}`
+  when `id` is given and is not the active session.
+  """
+  @spec close(integer() | nil) :: :ok | {:error, :busy | :changed}
+  def close(id \\ nil), do: GenServer.call(__MODULE__, {:close, id})
+
+  @doc """
+  Sets the active session to trace `node` with `attrs` (see `Config`); a stopped session goes
+  back to `:idle`. Selected pids are resolved on `node` in the caller. Returns `{:error, :busy}`
+  while it runs, and `{:error, :changed}` when `id` is given and is not the active session.
+  """
+  @spec configure(node(), map(), origin(), integer() | nil) ::
+          {:ok, Session.t()}
+          | {:error, :no_session | :busy | :changed | Ecto.Changeset.t() | term()}
+  def configure(node, attrs, origin, id \\ nil) when origin in [:ui, :mcp] do
     with {:ok, config} <- attrs |> Config.changeset() |> Ecto.Changeset.apply_action(:validate),
          {:ok, _pids} <- resolve_pids(node, config) do
-      GenServer.call(__MODULE__, {:configure, node, config, origin})
+      GenServer.call(__MODULE__, {:configure, node, config, origin, id})
     end
   end
 
   @doc """
   Starts or resumes the configured session, resolving its pids on the node again in the caller.
-  The agent's refusals come back as `{:error, reason}`, and `{:error, :changed}` means the
-  session was reconfigured meanwhile.
+  The agent's refusals come back as `{:error, reason}`, `{:error, :changed}` means the
+  session was reconfigured or replaced meanwhile, or is not session `id` when that is given,
+  and `{:error, :storage_limit}` that a saved session has no storage left.
   """
-  @spec start(origin()) :: {:ok, Session.t()} | {:error, term()}
-  def start(origin) when origin in [:ui, :mcp] do
-    with {:ok, %{node: node, config: config}} <- startable(active()) do
+  @spec start(origin(), integer() | nil) :: {:ok, Session.t()} | {:error, term()}
+  def start(origin, id \\ nil) when origin in [:ui, :mcp] do
+    with {:ok, %{node: node, config: config} = session} <- startable(active(), id) do
       case resolve_pids(node, config) do
         {:ok, pids} ->
           args = Config.to_agent(config, pids)
-          GenServer.call(__MODULE__, {:start, origin, node, config, args}, @call_timeout)
+
+          GenServer.call(
+            __MODULE__,
+            {:start, origin, session.id, node, config, args},
+            @call_timeout
+          )
 
         {:error, reason} ->
           start_failed(reason, origin)
@@ -155,15 +225,19 @@ defmodule Voyager.Services.Tracer do
 
   @doc """
   Asks the remote tracer to stop; a `:stopped` entry with reason `:stopped` follows.
-  Stops any session, whoever started it.
+  Stops any session, whoever started it, unless `id` is given and is not the active session:
+  that returns `{:error, :changed}`.
   """
-  @spec stop(origin()) :: :ok
-  def stop(origin) when origin in [:ui, :mcp] do
-    with {:ok, node, tracer} <- GenServer.call(__MODULE__, {:stop, origin}) do
-      stop_tracer(node, tracer)
-    end
+  @spec stop(origin(), integer() | nil) :: :ok | {:error, :changed}
+  def stop(origin, id \\ nil) when origin in [:ui, :mcp] do
+    case GenServer.call(__MODULE__, {:stop, origin, id}) do
+      {:ok, node, tracer} ->
+        stop_tracer(node, tracer)
+        :ok
 
-    :ok
+      reply ->
+        reply
+    end
   end
 
   @doc """
@@ -174,7 +248,7 @@ defmodule Voyager.Services.Tracer do
   def disconnecting, do: GenServer.cast(__MODULE__, :disconnecting)
 
   @spec active() :: Session.t() | nil
-  def active, do: GenServer.call(__MODULE__, :active)
+  def active, do: GenServer.call(__MODULE__, :active, @call_timeout)
 
   @doc "Session `id`, and whether it is the `:active` one or only `:saved`. The database is read in the caller."
   @spec session(integer()) :: {:ok, Session.t(), :active | :saved} | {:error, :not_found}
@@ -188,6 +262,26 @@ defmodule Voyager.Services.Tracer do
   @doc "The total budget in MB that saved sessions share."
   @spec storage_limit_mb() :: non_neg_integer()
   def storage_limit_mb, do: Settings.get(:trace_storage_limit_mb, @default_storage_limit_mb)
+
+  @doc """
+  Saves the storage limit and gives the active session its new share, stopping its run once
+  the share is used up. Lowering it deletes nothing. Returns `{:error, :locked}` when
+  application config sets it.
+  """
+  @spec put_storage_limit_mb(pos_integer()) :: :ok | {:error, :locked | Ecto.Changeset.t()}
+  def put_storage_limit_mb(mb) when is_integer(mb) and mb > 0 do
+    with {:ok, _setting} <- Settings.put(:trace_storage_limit_mb, mb),
+         do: GenServer.cast(__MODULE__, :storage_limit_changed)
+  end
+
+  @doc "The bytes the other saved sessions leave of the storage limit for session `id`."
+  @spec storage_limit(integer()) :: non_neg_integer()
+  def storage_limit(id) when is_integer(id) do
+    max(storage_limit_mb() * 1_000_000 - TraceSessionQueries.bytes_except(id), 0)
+  end
+
+  @spec storage_limit_locked?() :: boolean()
+  def storage_limit_locked?, do: Settings.locked?(:trace_storage_limit_mb)
 
   @spec kept_traces() :: pos_integer()
   defdelegate kept_traces, to: MemoryLog
@@ -222,8 +316,9 @@ defmodule Voyager.Services.Tracer do
   end
 
   @doc """
-  Up to `:limit` (default 100) trace entries of session `id` containing `query`, ignoring ASCII
-  case, with `seq` below `:before`, newest first. Runs in the caller. A saved session searches
+  Up to `:limit` (default 100) trace entries of session `id` containing `query` as written in
+  the syntax rows are shown in (`TermSyntax.current/0`), ignoring ASCII case, with `seq` below
+  `:before`, newest first. Runs in the caller. A saved session searches
   all its traces, an unsaved one the at most #{@kept_traces} still in memory. `total` counts
   every match, and is nil once `:before` is given. Raises `ArgumentError` on an unknown option
   or a bad value.
@@ -234,12 +329,99 @@ defmodule Voyager.Services.Tracer do
     opts = Keyword.validate!(opts, [:before, limit: 100])
     Enum.each(opts, fn {key, value} -> validate_entries_opt!(key, value) end)
     query = Search.query(query)
+    syntax = TermSyntax.current()
 
     if id > 0 do
-      with_saved(id, fn _row -> {:ok, TraceEntryQueries.search(id, query, opts)} end)
+      with_saved(id, fn _row -> {:ok, TraceEntryQueries.search(id, query, syntax, opts)} end)
     else
-      with {:ok, traces} <- GenServer.call(__MODULE__, {:kept_traces, id}),
-           do: {:ok, Search.filter(traces, query, opts)}
+      with {:ok, log} <- GenServer.call(__MODULE__, {:memory_log, id}),
+           do: {:ok, Search.filter(log.traces, query, syntax, opts)}
+    end
+  end
+
+  @doc """
+  The call that trace event `seq` of session `id` belongs to: its call event and outcome, either
+  nil when the log lacks it, and the config that traced the event. `{:error, :not_found}` when the
+  session or the event is gone, as an unsaved session keeps only its newest #{@kept_traces}
+  traces. Runs in the caller.
+  """
+  @spec find_call(integer(), non_neg_integer()) :: {:ok, call()} | {:error, :not_found}
+  def find_call(id, seq) do
+    found =
+      if id > 0 do
+        with_saved(id, fn _row -> {:ok, TraceEntryQueries.find_call(id, seq)} end)
+      else
+        with {:ok, log} <- GenServer.call(__MODULE__, {:memory_log, id}),
+             do: {:ok, MemoryLog.find_call(log, seq)}
+      end
+
+    case found do
+      {:ok, nil} -> {:error, :not_found}
+      found -> found
+    end
+  end
+
+  @doc """
+  The runs, activity histogram and event `Summary` of session `id` (whole session and
+  since its last start). Runs in the caller for saved sessions. While the active session
+  runs, its summaries and activity come from memory and `activity` covers only the last
+  minute (`live?: true`); once stopped it has one segment per run with the gaps between them,
+  and past `Overview`'s bucket cap only the newest runs get one. For an unsaved stopped
+  session, `activity` covers only the at most #{@kept_traces} traces kept in memory.
+  """
+  @spec overview(integer()) ::
+          {:ok,
+           %{
+             runs: [Overview.run()],
+             activity: Overview.activity() | nil,
+             summary: Summary.t(),
+             last_run_summary: Summary.t()
+           }}
+          | {:error, :not_found}
+  def overview(id) when is_integer(id) do
+    case GenServer.call(__MODULE__, {:overview, id}, @call_timeout) do
+      {:saved, nil} ->
+        with_saved(id, fn row -> {:ok, saved_overview(row)} end)
+
+      # A running session is polled, and Writer.flush/0 behind a backlog outlasts its call timeout.
+      {:saved, %{live: %{}} = active} ->
+        {:ok, active_overview(id, active)}
+
+      {:saved, active} ->
+        with_saved(id, fn _row -> {:ok, active_overview(id, active)} end)
+
+      reply ->
+        reply
+    end
+  end
+
+  @doc """
+  The `Summary` of every trace event of session `id`, including those evicted from memory,
+  and of those since its last start. Kept up to date in memory for the active session; another
+  saved session is summarized from the database in the caller, a scan of all its events.
+  """
+  @spec summary(integer()) ::
+          {:ok, %{session: Summary.t(), last_run: Summary.t()}} | {:error, :not_found}
+  def summary(id) do
+    case GenServer.call(__MODULE__, {:summary, id}) do
+      :saved -> with_saved(id, &{:ok, TraceEntryQueries.summaries(&1.id)})
+      reply -> reply
+    end
+  end
+
+  @doc "The runs of session `id`, oldest first. Runs in the caller for saved sessions."
+  @spec runs(integer()) :: {:ok, [Overview.run()]} | {:error, :not_found}
+  def runs(id) do
+    case GenServer.call(__MODULE__, {:runs, id}) do
+      {:saved, active} ->
+        with_saved(id, fn row ->
+          session = active || saved_session(row)
+          {runs, _max_ats} = saved_runs(row.id, TraceEntryQueries.controls(row.id), session)
+          {:ok, runs}
+        end)
+
+      reply ->
+        reply
     end
   end
 
@@ -248,8 +430,11 @@ defmodule Voyager.Services.Tracer do
 
   @impl true
   def handle_continue(:interrupt_running, state) do
-    Writer.flush()
+    # Nothing appends until this returns, so the wait ends; a timeout would exit on every restart.
+    Writer.flush(:infinity)
     TraceSessionActions.interrupt_running()
+    TraceSessionActions.delete_unconfigured()
+    broadcast({:session_closed, nil})
     broadcast_session(nil)
     {:noreply, state}
   end
@@ -259,32 +444,47 @@ defmodule Voyager.Services.Tracer do
       when is_session_change(request),
       do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:create, origin, save}, _from, _state) do
+  def handle_call({:create, origin, save}, _from, state) do
+    prune_unconfigured(state.session)
+
     origin
     |> new_session(save)
     |> activate()
   end
 
-  def handle_call({:create_and_start, origin, node, config, {spec, limits}}, _from, state) do
-    session = %{new_session(origin, false) | node: node, config: config}
+  def handle_call({:create_configured, origin, save, node, config}, _from, state) do
+    prune_unconfigured(state.session)
+    session = %{new_session(origin, save) | node: node, config: config}
+    broadcast({:session_activated, session})
 
-    case start_tracer(session, spec, limits) do
-      {:ok, tracer} ->
-        broadcast({:session_activated, session})
+    state =
+      append(%__MODULE__{session: session}, [Entry.configured(origin, node, config, nil)])
 
-        state =
-          %__MODULE__{session: session}
-          |> append([Entry.configured(origin, node, config, nil)])
-          |> begin_run(tracer, origin)
+    {:reply, {:ok, state.session}, state}
+  end
 
-        {:reply, {:ok, state.session}, state}
+  def handle_call({:create_and_start, origin, save, node, config, {spec, limits}}, _from, state) do
+    session = %{new_session(origin, save) | node: node, config: config}
 
+    with :ok <- check_storage(session),
+         {:ok, tracer, clock_offset_us} <- start_tracer(session, spec, limits) do
+      prune_unconfigured(state.session)
+      broadcast({:session_activated, session})
+
+      state =
+        %__MODULE__{session: session}
+        |> append([Entry.configured(origin, node, config, nil)])
+        |> begin_run(tracer, origin, clock_offset_us)
+
+      {:reply, {:ok, state.session}, state}
+    else
       {:error, reason} ->
+        if save, do: delete_unstarted(session.id)
         {:reply, start_failed(reason, origin), state}
     end
   end
 
-  def handle_call({:load, id}, _from, state) do
+  def handle_call({:load, id, summaries}, _from, state) do
     Writer.flush()
     TraceSessionActions.interrupt_running()
 
@@ -293,9 +493,11 @@ defmodule Voyager.Services.Tracer do
         {:reply, {:error, :not_found}, state}
 
       row ->
+        unless match?(%Session{id: ^id}, state.session), do: prune_unconfigured(state.session)
+
         row
         |> saved_session()
-        |> activate()
+        |> activate(%MemoryLog{summary: summaries.session, last_run_summary: summaries.last_run})
     end
   end
 
@@ -303,64 +505,90 @@ defmodule Voyager.Services.Tracer do
     do: {:reply, {:error, :busy}, state}
 
   def handle_call({:delete, id}, _from, %{session: %{id: id, save: true}}) do
-    Writer.flush()
+    result = TraceSessionActions.delete(id)
     broadcast({:session_closed, id})
     broadcast_session(nil)
-    {:reply, TraceSessionActions.delete(id), %__MODULE__{}}
+    {:reply, result, %__MODULE__{}}
   end
 
   def handle_call({:delete, id}, _from, state) do
-    Writer.flush()
-    {:reply, TraceSessionActions.delete(id), state}
+    result = TraceSessionActions.delete(id)
+    if match?({:ok, _row}, result), do: broadcast({:session_deleted, id})
+    {:reply, result, refresh_storage_limit(state)}
   end
 
-  def handle_call(:close, _from, %{session: nil} = state), do: {:reply, :ok, state}
+  def handle_call({:close, _id}, _from, %{session: nil} = state), do: {:reply, :ok, state}
 
-  def handle_call(:close, _from, %{session: session}) do
+  def handle_call({:close, id}, _from, %{session: %{id: active}} = state)
+      when is_integer(id) and id != active,
+      do: {:reply, {:error, :changed}, state}
+
+  def handle_call({:close, _id}, _from, %{session: session}) do
+    prune_unconfigured(session)
     broadcast({:session_closed, session.id})
     broadcast_session(nil)
     {:reply, :ok, %__MODULE__{}}
   end
 
-  def handle_call({:configure, _node, _config, _origin}, _from, %{session: nil} = state),
+  def handle_call({:configure, _node, _config, _origin, _id}, _from, %{session: nil} = state),
     do: {:reply, {:error, :no_session}, state}
 
-  def handle_call({:configure, node, config, origin}, _from, state) do
+  def handle_call(
+        {:configure, _node, _config, _origin, id},
+        _from,
+        %{session: %{id: active}} = state
+      )
+      when is_integer(id) and id != active,
+      do: {:reply, {:error, :changed}, state}
+
+  def handle_call({:configure, node, config, origin, _id}, _from, %{session: session} = state) do
+    idle = %{session | node: node, config: config, status: :idle, stop_reason: nil}
+
     state =
-      %{state | session: %{state.session | node: node, config: config}}
-      |> append([Entry.configured(origin, node, config, state.session.config)])
+      %{state | session: idle}
+      |> append([Entry.configured(origin, node, config, session.config)])
 
     {:reply, {:ok, state.session}, state}
   end
 
-  def handle_call({:start, _origin, _node, _config, _args}, _from, %{session: nil} = state),
+  def handle_call({:start, _origin, _id, _node, _config, _args}, _from, %{session: nil} = state),
     do: {:reply, {:error, :no_session}, state}
 
   # The caller resolved the pids, so `node` and `config` must still be the session's.
   def handle_call(
-        {:start, origin, node, config, {spec, limits}},
+        {:start, origin, id, node, config, {spec, limits}},
         _from,
-        %{session: %Session{node: node, config: config} = session} = state
+        %{session: %Session{id: id, node: node, config: config} = session} = state
       ) do
-    case start_tracer(session, spec, limits) do
-      {:ok, tracer} ->
-        state = begin_run(state, tracer, origin)
-        {:reply, {:ok, state.session}, state}
-
-      {:error, reason} ->
-        {:reply, start_failed(reason, origin), state}
+    with :ok <- check_storage(session),
+         {:ok, tracer, clock_offset_us} <- start_tracer(session, spec, limits) do
+      state = begin_run(state, tracer, origin, clock_offset_us)
+      {:reply, {:ok, state.session}, state}
+    else
+      {:error, reason} -> {:reply, start_failed(reason, origin), state}
     end
   end
 
-  def handle_call({:start, _origin, _node, _config, _args}, _from, state),
+  def handle_call({:start, _origin, _id, _node, _config, _args}, _from, state),
     do: {:reply, {:error, :changed}, state}
 
   # The session ends on the tracer's done message or its DOWN, never on this reply.
-  def handle_call({:stop, origin}, _from, %{session: %{status: :running} = session} = state) do
+  def handle_call(
+        {:stop, origin, id},
+        _from,
+        %{session: %{status: :running, id: active} = session} = state
+      )
+      when is_nil(id) or id == active do
     {:reply, {:ok, session.node, session.tracer}, put_stop_request(state, :stopped, origin)}
   end
 
-  def handle_call({:stop, _origin}, _from, state), do: {:reply, :ok, state}
+  def handle_call({:stop, _origin, id}, _from, %{session: %{id: id}} = state),
+    do: {:reply, :ok, state}
+
+  def handle_call({:stop, _origin, id}, _from, state) when is_integer(id),
+    do: {:reply, {:error, :changed}, state}
+
+  def handle_call({:stop, _origin, _id}, _from, state), do: {:reply, :ok, state}
 
   def handle_call(:active, _from, state), do: {:reply, state.session, state}
 
@@ -374,12 +602,66 @@ defmodule Voyager.Services.Tracer do
 
   def handle_call({:entries, _id, _opts}, _from, state), do: {:reply, :saved, state}
 
-  def handle_call({:kept_traces, id}, _from, %{session: %{id: id, save: false}} = state),
-    do: {:reply, {:ok, state.log.traces}, state}
+  def handle_call(
+        {:overview, id},
+        _from,
+        %{session: %{id: id, save: false} = session} = state
+      ) do
+    runs = Overview.runs(state.log.controls, session)
 
-  def handle_call({:kept_traces, _id}, _from, state), do: {:reply, {:error, :not_found}, state}
+    activity =
+      live_activity(state) ||
+        Overview.activity(runs, Overview.trace_timestamps(runs, state.log.traces))
+
+    {:reply,
+     {:ok,
+      %{
+        runs: runs,
+        activity: activity,
+        summary: state.log.summary,
+        last_run_summary: state.log.last_run_summary
+      }}, state}
+  end
+
+  def handle_call({:overview, id}, _from, %{session: %{id: id} = session} = state) do
+    active = %{
+      session: session,
+      controls: state.log.controls,
+      summary: state.log.summary,
+      last_run_summary: state.log.last_run_summary,
+      live: live_activity(state)
+    }
+
+    {:reply, {:saved, active}, state}
+  end
+
+  def handle_call({:overview, _id}, _from, state), do: {:reply, {:saved, nil}, state}
+
+  def handle_call({:summary, id}, _from, %{session: %{id: id}} = state),
+    do:
+      {:reply, {:ok, %{session: state.log.summary, last_run: state.log.last_run_summary}}, state}
+
+  def handle_call({:summary, _id}, _from, state), do: {:reply, :saved, state}
+
+  def handle_call({:runs, id}, _from, %{session: %{id: id, save: false} = session} = state),
+    do: {:reply, {:ok, Overview.runs(state.log.controls, session)}, state}
+
+  def handle_call({:runs, id}, _from, %{session: %{id: id} = session} = state),
+    do: {:reply, {:saved, session}, state}
+
+  def handle_call({:runs, _id}, _from, state), do: {:reply, {:saved, nil}, state}
+
+  def handle_call({:memory_log, id}, _from, %{session: %{id: id, save: false}} = state),
+    do: {:reply, {:ok, state.log}, state}
+
+  def handle_call({:memory_log, _id}, _from, state), do: {:reply, {:error, :not_found}, state}
 
   @impl true
+  def handle_cast(:storage_limit_changed, state) do
+    broadcast({:storage_limit_changed, storage_limit_mb()})
+    {:noreply, refresh_storage_limit(state)}
+  end
+
   def handle_cast(:disconnecting, %{session: %{status: :running}} = state),
     do: {:noreply, put_stop_request(state, :disconnected, nil)}
 
@@ -411,18 +693,40 @@ defmodule Voyager.Services.Tracer do
     {:noreply, end_run(state, down_reason(reason), session.dropped)}
   end
 
-  def handle_info({:trace_written, id, bytes}, %{session: %{id: id} = session} = state),
-    do: {:noreply, stop_over_limit(%{state | session: %{session | bytes: bytes}})}
+  def handle_info({:trace_written, id, bytes}, %{session: %{id: id} = session} = state) do
+    session = %{session | bytes: bytes}
+    broadcast_entries(session, [])
+    {:noreply, stop_over_limit(%{state | session: session})}
+  end
+
+  def handle_info({:trace_written, other, _bytes}, state) do
+    broadcast({:session_written, other})
+    {:noreply, refresh_storage_limit(state)}
+  end
 
   def handle_info({:trace_write_failed, id, _reason}, %{session: %{id: id}} = state),
     do: {:noreply, request_stop(state, :write_failed)}
 
+  def handle_info({:voyager_trace_started, tracer}, %{session: %{tracer: tracer}} = state),
+    do: {:noreply, state}
+
+  # A start that timed out here still runs once a suspended node answers, so nothing owns it.
+  def handle_info({:voyager_trace_started, tracer}, state) when is_pid(tracer) do
+    Logger.warning("Stopping tracer #{inspect(tracer)} on #{node(tracer)}, whose start timed out")
+    stop_tracer_async(node(tracer), tracer)
+    {:noreply, state}
+  end
+
   def handle_info(_stale, state), do: {:noreply, state}
 
-  defp startable(nil), do: {:error, :no_session}
-  defp startable(%Session{config: nil}), do: {:error, :not_configured}
-  defp startable(%Session{status: :running}), do: {:error, :busy}
-  defp startable(%Session{} = session), do: {:ok, session}
+  defp startable(nil, _id), do: {:error, :no_session}
+
+  defp startable(%Session{id: active}, id) when is_integer(id) and id != active,
+    do: {:error, :changed}
+
+  defp startable(%Session{config: nil}, _id), do: {:error, :not_configured}
+  defp startable(%Session{status: :running}, _id), do: {:error, :busy}
+  defp startable(%Session{} = session, _id), do: {:ok, session}
 
   defp resolve_pids(_node, %Config{processes: processes}) when processes != :pids, do: {:ok, []}
 
@@ -438,6 +742,9 @@ defmodule Voyager.Services.Tracer do
 
   defp stop_tracer(node, tracer),
     do: Agent.call(node, :trace_stop, [tracer], Agent.default_timeout())
+
+  defp stop_tracer_async(node, tracer),
+    do: Task.Supervisor.start_child(Voyager.TaskSupervisor, fn -> stop_tracer(node, tracer) end)
 
   defp validate_entries_opt!(:order, order) when order in [:asc, :desc], do: :ok
   defp validate_entries_opt!(:limit, limit) when is_integer(limit) and limit >= 1, do: :ok
@@ -466,7 +773,25 @@ defmodule Voyager.Services.Tracer do
     row.id
   end
 
-  defp new_session_id(_origin, false), do: -System.unique_integer([:positive])
+  # `System.unique_integer/1` repeats after a restart, and a copied AI prompt outlives one.
+  defp new_session_id(_origin, false), do: -System.os_time(:microsecond)
+
+  # A stored config that no longer loads is also nil; `seq: 0` leaves that session and its traces alone.
+  defp prune_unconfigured(%Session{id: id, save: true, config: nil, seq: 0}) do
+    case TraceSessionActions.delete(id) do
+      {:ok, _row} ->
+        :ok
+
+      {:error, :not_found} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Failed to delete unconfigured trace session #{id}: #{inspect(reason)}")
+        :ok
+    end
+  end
+
+  defp prune_unconfigured(_session), do: :ok
 
   defp with_saved(id, fun) do
     Writer.flush()
@@ -487,24 +812,101 @@ defmodule Voyager.Services.Tracer do
     )
   end
 
-  defp activate(session) do
+  defp fill_interrupted_run(session_id, %{stopped_at: nil, reason: reason} = run, max_ats)
+       when reason != :running do
+    {traces, max_at} = TraceEntryQueries.open_run_extent(session_id, run)
+
+    {duration_ms, max_ats} =
+      case max_at do
+        %DateTime{} = at ->
+          {max(DateTime.diff(at, run.started_at, :millisecond), 0),
+           Map.put(max_ats, run.index, DateTime.to_unix(at, :microsecond))}
+
+        nil ->
+          {0, max_ats}
+      end
+
+    {%{run | traces: traces, duration_ms: duration_ms}, max_ats}
+  end
+
+  defp fill_interrupted_run(_session_id, run, max_ats), do: {run, max_ats}
+
+  defp saved_overview(row) do
+    controls = TraceEntryQueries.controls(row.id)
+    traces_before = TraceEntryQueries.traces_before_last_run(row.id)
+
+    {runs, max_ats} =
+      saved_runs(row.id, controls, Session.from_row(row, controls, traces_before, 0, 0))
+
+    summaries = TraceEntryQueries.summaries(row.id)
+
+    %{
+      runs: runs,
+      activity: TraceEntryQueries.activity(row.id, runs, max_ats),
+      summary: summaries.session,
+      last_run_summary: summaries.last_run
+    }
+  end
+
+  defp active_overview(id, %{
+         session: session,
+         controls: kept_controls,
+         summary: summary,
+         last_run_summary: last_run_summary,
+         live: live
+       }) do
+    # The Writer may still hold this activation's newest controls; the log keeps them all.
+    controls = Enum.uniq_by(kept_controls ++ TraceEntryQueries.controls(id), & &1.seq)
+    {runs, max_ats} = saved_runs(id, controls, session)
+
+    %{
+      runs: runs,
+      activity: live || TraceEntryQueries.activity(id, runs, max_ats),
+      summary: summary,
+      last_run_summary: last_run_summary
+    }
+  end
+
+  # An interrupted run's traces are range-scanned on every overview poll.
+  defp saved_runs(session_id, controls, session) do
+    controls
+    |> Overview.runs(session)
+    |> Enum.map_reduce(%{}, &fill_interrupted_run(session_id, &1, &2))
+  end
+
+  defp live_activity(%{session: %{status: :running}, log: log}),
+    do: Overview.live_activity(log.live)
+
+  defp live_activity(_state), do: nil
+
+  defp activate(session, log \\ %MemoryLog{}) do
     broadcast({:session_activated, session})
     broadcast_session(session)
-    {:reply, {:ok, session}, %__MODULE__{session: session}}
+    {:reply, {:ok, session}, %__MODULE__{session: session, log: log}}
   end
 
   defp start_tracer(session, spec, limits) do
-    with {:ok, reply} <-
-           Agent.call(session.node, :trace_start, [self(), spec, limits], Agent.default_timeout()),
-         do: reply
+    case Agent.call(session.node, :trace_start, [self(), spec, limits], Agent.default_timeout()) do
+      # trace_start reads the remote clock after setup, so a call midpoint stamps traces early.
+      {:ok, {:ok, tracer, remote_us}} ->
+        {:ok, tracer, System.os_time(:microsecond) - remote_us}
+
+      {:ok, {:error, _} = error} ->
+        error
+
+      {:error, _} = error ->
+        error
+    end
   end
 
-  defp begin_run(%{session: session} = state, tracer, origin) do
+  defp begin_run(%{session: session} = state, tracer, origin, clock_offset_us) do
     Process.monitor(tracer)
     session = Session.running(session, tracer, storage_limit(session.id))
     emit_started(session, origin)
 
-    append(%{state | session: session, run: Run.new(session, origin)}, [Entry.started(origin)])
+    append(%{state | session: session, run: Run.new(session, origin, clock_offset_us)}, [
+      Entry.started(origin)
+    ])
   end
 
   @spec end_run(state(), stop_reason(), non_neg_integer()) :: state()
@@ -547,11 +949,20 @@ defmodule Voyager.Services.Tracer do
 
   defp stop_over_limit(state), do: state
 
-  defp request_stop(%{session: session, run: %Run{stop_request: nil}} = state, reason) do
-    Task.Supervisor.start_child(Voyager.TaskSupervisor, fn ->
-      stop_tracer(session.node, session.tracer)
-    end)
+  # A run is only stopped after a write passes the limit, so each start on a full session grows it.
+  defp check_storage(%Session{save: true, id: id, bytes: bytes}) do
+    if bytes >= storage_limit(id), do: {:error, :storage_limit}, else: :ok
+  end
 
+  defp check_storage(_session), do: :ok
+
+  defp delete_unstarted(id) do
+    with {:error, reason} <- TraceSessionActions.delete(id),
+         do: Logger.error("Deleting unstarted trace session #{id} failed: #{inspect(reason)}")
+  end
+
+  defp request_stop(%{session: session, run: %Run{stop_request: nil}} = state, reason) do
+    stop_tracer_async(session.node, session.tracer)
     put_stop_request(state, reason, nil)
   end
 
@@ -560,9 +971,13 @@ defmodule Voyager.Services.Tracer do
   defp put_stop_request(%{run: run} = state, reason, origin),
     do: %{state | run: %{run | stop_request: {reason, origin}}}
 
-  defp storage_limit(id) do
-    max(storage_limit_mb() * 1_000_000 - TraceSessionQueries.bytes_except(id), 0)
+  defp refresh_storage_limit(%{session: %Session{save: true} = session} = state) do
+    session = %{session | storage_limit: storage_limit(session.id)}
+    broadcast_entries(session, [])
+    stop_over_limit(%{state | session: session})
   end
+
+  defp refresh_storage_limit(state), do: state
 
   defp down_reason(:noconnection), do: :node_down
   defp down_reason(reason), do: {:tracer_down, reason}
@@ -581,10 +996,14 @@ defmodule Voyager.Services.Tracer do
     session = %{session | seq: session.seq + length(entries)}
 
     if session.save, do: Writer.append(session, entries)
-    broadcast({:session_entries, session, entries})
-    broadcast_session(session)
+    broadcast_entries(session, entries)
 
     %{state | session: session, log: log}
+  end
+
+  defp broadcast_entries(session, entries) do
+    broadcast({:session_entries, session, entries})
+    broadcast_session(session)
   end
 
   defp broadcast(message), do: Phoenix.PubSub.broadcast(Voyager.PubSub, @topic, message)

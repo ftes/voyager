@@ -9,8 +9,9 @@ defmodule Voyager.TraceSessionsTest do
   alias Voyager.Schemas.TraceEvent
   alias Voyager.Schemas.TraceSession
   alias Voyager.Services.Tracer.Config
-  alias Voyager.Services.Tracer.Search
+  alias Voyager.Services.Tracer.Overview
   alias Voyager.Services.Tracer.Session
+  alias Voyager.Services.Tracer.Summary
 
   test "interrupt_running/0 stops running sessions" do
     %{id: running} = session!(:running)
@@ -45,7 +46,17 @@ defmodule Voyager.TraceSessionsTest do
 
   test "round-trips session entries" do
     %{id: id} = session!(:stopped)
-    config = %Config{module: "Elixir.Date", pids: ["<0.1.0>"], capture: :args, max_events: 5}
+
+    config = %Config{
+      module: "Elixir.Date",
+      pids: ["<0.1.0>"],
+      capture: :args,
+      max_events: 5,
+      match_spec_enabled: true,
+      match_spec_source: "fn [a] -> a end",
+      match_spec_syntax: :elixir,
+      match_spec: [{[:"$1"], [], [:"$1"]}]
+    }
 
     entries = [
       %{
@@ -117,7 +128,8 @@ defmodule Voyager.TraceSessionsTest do
       trace(0, %{args: [self(), "bin", make_ref()], truncated: true}),
       trace(1, %{type: :return, value: nil, truncated: false, duration_us: 12}),
       trace(2, %{type: :exception, value: {:error, :badarg}, truncated: false}),
-      trace(3, %{process: {:proc_lib, :init_p, 5}})
+      trace(3, %{process: {:proc_lib, :init_p, 5}}),
+      trace(4, %{message: [data: 1], truncated: false})
     ]
 
     TraceEntryActions.insert_all(id, entries)
@@ -136,7 +148,8 @@ defmodule Voyager.TraceSessionsTest do
     assert %{search_text: text} = Repo.get_by!(TraceEvent, session_id: id)
 
     assert text ==
-             ~s(#PID#{pid_string} :my_server Date.leap_year?/1 [#PID#{pid_string}, "bin"])
+             ~s|#PID#{pid_string} :my_server Date.leap_year?/1 (#PID#{pid_string}, "bin")\n| <>
+               ~s|#{pid_string} my_server 'Elixir.Date':'leap_year?'/1 (#{pid_string}, <<"bin">>)|
 
     terms = [pid, :my_server, call.args] |> Enum.map(&:erlang.external_size/1) |> Enum.sum()
 
@@ -160,9 +173,9 @@ defmodule Voyager.TraceSessionsTest do
     bytes = TraceEntryActions.insert_all(id, [trace(0, %{args: args, truncated: false})])
 
     assert [%{args: ^args}] = TraceEntryQueries.page(id, limit: 1)
-    assert %{args: stored} = Repo.get_by!(TraceEvent, session_id: id)
+    assert %{args: stored, search_text: text} = Repo.get_by!(TraceEvent, session_id: id)
     assert byte_size(stored) < :erlang.external_size(args) / 10
-    assert bytes < :erlang.external_size(args)
+    assert bytes - byte_size(text) < :erlang.external_size(args)
   end
 
   test "from_row/5 reads a never started session" do
@@ -212,7 +225,7 @@ defmodule Voyager.TraceSessionsTest do
     assert TraceEntryQueries.traces_before_last_run(never_started) == 0
   end
 
-  test "search/3 matches Search.text/1, one session and trace rows only" do
+  test "search/4 matches one syntax's line, one session and trace rows only" do
     %{id: id} = session!(:stopped)
     %{id: other} = session!(:stopped)
     needle = trace(1, %{args: ["needle"]})
@@ -226,9 +239,207 @@ defmodule Voyager.TraceSessionsTest do
     TraceEntryActions.insert_all(other, [trace(0, %{args: ["needle"]})])
 
     assert %{entries: [%{seq: 1}], total: 1} =
-             TraceEntryQueries.search(id, Search.text(needle), limit: 10)
+             TraceEntryQueries.search(id, ~s|("needle")|, :elixir, limit: 10)
 
-    assert %{entries: [], total: 0} = TraceEntryQueries.search(id, "started", limit: 10)
+    assert %{entries: [%{seq: 1}], total: 1} =
+             TraceEntryQueries.search(id, ~s|(<<"needle">>)|, :erlang, limit: 10)
+
+    assert %{total: 0} = TraceEntryQueries.search(id, ~s|(<<"needle">>)|, :elixir, limit: 10)
+    assert %{total: 0} = TraceEntryQueries.search(id, "Elixir.Date", :elixir, limit: 10)
+    assert %{total: 0} = TraceEntryQueries.search(id, "started", :elixir, limit: 10)
+  end
+
+  test "page/1 paginates by id, filters by node, excludes active id and counts runs" do
+    config = %Config{module: "Elixir.Date", function: "leap_year?", arity: 1, max_events: 10}
+
+    s1 =
+      Repo.insert!(%TraceSession{
+        origin: :ui,
+        status: :stopped,
+        node: "a@host",
+        config: Map.from_struct(config)
+      })
+
+    s2 = Repo.insert!(%TraceSession{origin: :mcp, status: :stopped, node: "b@host"})
+    s3 = Repo.insert!(%TraceSession{origin: :ui, status: :stopped, node: "a@host"})
+
+    TraceEntryActions.insert_all(s1.id, [
+      %{seq: 0, kind: :started, at: 1, origin: :ui},
+      %{seq: 1, kind: :started, at: 2, origin: :ui}
+    ])
+
+    assert %{rows: [first, second], has_more?: true} = TraceSessionQueries.page(limit: 2)
+    assert [first.id, second.id] == [s3.id, s2.id]
+
+    assert %{rows: [oldest], has_more?: false} =
+             TraceSessionQueries.page(before_id: second.id, limit: 2)
+
+    assert oldest.id == s1.id
+    assert oldest.runs == 2
+    assert %Config{module: "Elixir.Date"} = oldest.config
+
+    assert %{rows: [only_a], has_more?: false} =
+             TraceSessionQueries.page(node: "a@host", exclude_id: s3.id, limit: 10)
+
+    assert only_a.id == s1.id
+    assert TraceSessionQueries.counts_by_node(nil) == %{"a@host" => 2, "b@host" => 1}
+    assert TraceSessionQueries.counts_by_node(s3.id) == %{"a@host" => 1, "b@host" => 1}
+    assert TraceSessionQueries.total_count(s3.id) == 2
+  end
+
+  test "find_listed/2 loads a saved session matching the node filter and counts runs" do
+    saved =
+      Repo.insert!(%TraceSession{
+        origin: :ui,
+        status: :stopped,
+        node: "a@host"
+      })
+
+    TraceEntryActions.insert_all(saved.id, [
+      %{seq: 0, kind: :started, at: 1, origin: :ui},
+      %{seq: 1, kind: :started, at: 2, origin: :ui}
+    ])
+
+    assert %{id: id, runs: 2} = TraceSessionQueries.find_listed(saved.id, "a@host")
+    assert id == saved.id
+    assert %{id: ^id, runs: 2} = TraceSessionQueries.find_listed(saved.id, nil)
+    assert TraceSessionQueries.find_listed(saved.id, "b@host") == nil
+    assert TraceSessionQueries.find_listed(saved.id + 999, nil) == nil
+  end
+
+  test "returns nil config for a stored row whose config no longer matches the schema" do
+    stale =
+      Repo.insert!(%TraceSession{
+        origin: :ui,
+        status: :stopped,
+        node: "a@host",
+        config: %{"module" => "Elixir.Date", "processes" => "everything"}
+      })
+
+    Repo.insert!(%Voyager.Schemas.TraceSessionEvent{
+      session_id: stale.id,
+      seq: 0,
+      kind: :configured,
+      at: ~U[2026-01-01 00:00:00.000000Z],
+      origin: :ui,
+      node: "a@host",
+      config: %{"module" => "Elixir.Date", "arity" => "x"}
+    })
+
+    assert %{rows: [%{id: id, config: nil}]} = TraceSessionQueries.page(limit: 10)
+    assert id == stale.id
+    assert [%{kind: :configured, config: nil}] = TraceEntryQueries.controls(stale.id)
+  end
+
+  test "activity/3 buckets saved trace rows in SQLite to match Overview.activity/2" do
+    %{id: id} = session!(:stopped)
+
+    controls = [
+      %{seq: 0, kind: :started, at: 1_000_000, origin: :ui},
+      %{
+        seq: 2,
+        kind: :stopped,
+        at: 6_000_000,
+        origin: :ui,
+        reason: :stopped,
+        traces: 1,
+        dropped: 0
+      },
+      %{seq: 3, kind: :started, at: 10_000_000, origin: :ui},
+      %{
+        seq: 6,
+        kind: :stopped,
+        at: 30_000_000,
+        origin: :ui,
+        reason: :stopped,
+        traces: 2,
+        dropped: 0
+      }
+    ]
+
+    traces = [
+      trace(1, %{at: 2_000_000}),
+      trace(4, %{at: 12_123_456}),
+      trace(5, %{at: 28_999_999})
+    ]
+
+    TraceEntryActions.insert_all(id, controls ++ traces)
+
+    stopped_controls = TraceEntryQueries.controls(id)
+    stopped_session = Session.from_row(row(), stopped_controls, 0, 0, 0)
+    stopped_runs = Overview.runs(stopped_controls, stopped_session)
+
+    expected_stopped =
+      Overview.activity(stopped_runs, Overview.trace_timestamps(stopped_runs, traces))
+
+    assert TraceEntryQueries.activity(id, stopped_runs, %{}) == expected_stopped
+  end
+
+  test "activity/3 caps saved sessions with >60 runs to the newest 60 matching Overview.activity/2" do
+    %{id: id} = session!(:stopped)
+
+    {entries, traces} =
+      Enum.reduce(1..65, {[], []}, fn index, {all, traces} ->
+        start_at = (index - 1) * 10_000_000
+        start_seq = (index - 1) * 3
+        trace_entry = trace(start_seq + 1, %{at: start_at + 1_000_000})
+
+        run_entries = [
+          %{seq: start_seq, kind: :started, at: start_at, origin: :ui},
+          trace_entry,
+          %{
+            seq: start_seq + 2,
+            kind: :stopped,
+            at: start_at + 5_000_000,
+            origin: :ui,
+            reason: :stopped,
+            traces: 1,
+            dropped: 0
+          }
+        ]
+
+        {all ++ run_entries, [trace_entry | traces]}
+      end)
+
+    TraceEntryActions.insert_all(id, entries)
+    controls = TraceEntryQueries.controls(id)
+    runs = Overview.runs(controls, Session.from_row(row(), controls, 0, 0, 0))
+    expected = Overview.activity(runs, Overview.trace_timestamps(runs, Enum.reverse(traces)))
+
+    assert %{bucket_ms: 5_000, segments: segments} =
+             actual = TraceEntryQueries.activity(id, runs, %{})
+
+    assert length(segments) == 60
+    assert actual == expected
+  end
+
+  test "summaries/1 summarizes the last run, the whole session for one run and nothing before a start" do
+    %{id: one_run} = session!(:stopped)
+    %{id: two_runs} = session!(:stopped)
+    %{id: never_started} = session!(:idle)
+    started = &%{seq: &1, kind: :started, at: &1, origin: :ui}
+
+    TraceEntryActions.insert_all(one_run, [started.(0), trace(1, %{})])
+
+    TraceEntryActions.insert_all(two_runs, [
+      started.(0),
+      trace(1, %{}),
+      started.(2),
+      trace(3, %{}),
+      trace(4, %{})
+    ])
+
+    TraceEntryActions.insert_all(never_started, [trace(0, %{})])
+
+    assert %{session: %{calls: 1} = session, last_run: session} =
+             TraceEntryQueries.summaries(one_run)
+
+    assert %{session: %{calls: 3}, last_run: %{calls: 2}} = TraceEntryQueries.summaries(two_runs)
+
+    assert %{session: %{calls: 1}, last_run: %Summary{} = empty} =
+             TraceEntryQueries.summaries(never_started)
+
+    assert empty == %Summary{}
   end
 
   defp seqs(entries), do: Enum.map(entries, & &1.seq)

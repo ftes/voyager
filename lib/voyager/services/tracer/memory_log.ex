@@ -1,17 +1,28 @@
 defmodule Voyager.Services.Tracer.MemoryLog do
   @moduledoc """
-  An unsaved session's log, kept in memory with only its newest traces.
+  The active session's log, kept in memory with only its newest traces, summaries of all of
+  them and of its last run, and per-second trace counts of the last minute.
   """
 
+  alias Voyager.Services.Tracer
+  alias Voyager.Services.Tracer.CallPairing
   alias Voyager.Services.Tracer.Entry
+  alias Voyager.Services.Tracer.Overview
+  alias Voyager.Services.Tracer.Summary
 
   @kept_traces 500
 
   # `controls` keeps every configured/started/stopped entry, `traces` the newest
   # trace and dropped entries; both newest first.
-  defstruct controls: [], traces: []
+  defstruct controls: [], traces: [], summary: %Summary{}, last_run_summary: %Summary{}, live: %{}
 
-  @type t :: %__MODULE__{controls: [Entry.t()], traces: [Entry.t()]}
+  @type t :: %__MODULE__{
+          controls: [Entry.t()],
+          traces: [Entry.t()],
+          summary: Summary.t(),
+          last_run_summary: Summary.t(),
+          live: Overview.live_counts()
+        }
 
   @spec kept_traces() :: pos_integer()
   def kept_traces, do: @kept_traces
@@ -25,7 +36,15 @@ defmodule Voyager.Services.Tracer.MemoryLog do
     # Dropped entries come with every shed batch, so they are capped with the traces.
     kept = Enum.take(Enum.reverse(traces) ++ log.traces, @kept_traces)
 
-    {entries, %{log | controls: Enum.reverse(controls) ++ log.controls, traces: kept}}
+    {entries,
+     %{
+       log
+       | controls: Enum.reverse(controls) ++ log.controls,
+         traces: kept,
+         summary: Summary.add(log.summary, traces),
+         last_run_summary: summarize_last_run(log.last_run_summary, entries),
+         live: Overview.count_live(log.live, traces)
+     }}
   end
 
   @doc "The `Voyager.Services.Tracer.entries/2` page of the kept entries, where `next_seq` is the session's."
@@ -49,6 +68,32 @@ defmodule Voyager.Services.Tracer.MemoryLog do
 
     # Seqs have no gaps, so a seq in the covered range without an entry was evicted.
     %{entries: page, truncated?: length(page) < Range.size(covered)}
+  end
+
+  @doc "The call of kept trace event `seq`; nil when not kept."
+  @spec find_call(t(), non_neg_integer()) :: Tracer.call() | nil
+  def find_call(%__MODULE__{} = log, seq) do
+    case Enum.split_while(log.traces, &(&1.seq != seq)) do
+      {newer, [%{kind: :trace} = event | older]} ->
+        side = if event.type == :call, do: Enum.reverse(newer), else: older
+
+        event
+        |> CallPairing.find_call(side)
+        |> Map.put(:config, config_at(log, seq))
+
+      _not_kept ->
+        nil
+    end
+  end
+
+  defp config_at(log, seq),
+    do: Enum.find_value(log.controls, &(&1.kind == :configured and &1.seq < seq and &1.config))
+
+  defp summarize_last_run(summary, entries) do
+    Enum.reduce(entries, summary, fn
+      %{kind: :started}, _summary -> %Summary{}
+      entry, summary -> Summary.add(summary, [entry])
+    end)
   end
 
   # A full page covers the range up to its last entry; a short one the whole range.

@@ -6,28 +6,33 @@ defmodule VoyagerWeb.Components.Shell do
   use VoyagerWeb, :html
 
   alias Voyager.NodeSession.Session
+  alias Voyager.Services.McpAgents
   alias Voyager.Services.Tracer
+  alias VoyagerWeb.Components.SurveyComponents
   alias VoyagerWeb.Components.TracingComponents
   alias VoyagerWeb.Formatters
   alias VoyagerWeb.Hooks.UrlHook
+  alias VoyagerWeb.McpComponents
 
   attr :active_nav, :atom, default: nil
   attr :session, Session, required: true
-  attr :mcp_status, :map, default: %{alive?: false, url: nil}
+  attr :mcp_agents, McpAgents, default: %McpAgents{}
   attr :tracing_session, Tracer.Session, default: nil
+  attr :survey_nudge, :atom, default: :none
   slot :inner_block, required: true
 
   def shell(assigns) do
     ~H"""
     <div class="bg-base-200 flex h-full flex-col overflow-x-auto overflow-y-hidden">
       <div class="min-w-lg flex min-h-0 flex-1 flex-col">
-        <.topbar session={@session} mcp_status={@mcp_status} tracing_session={@tracing_session} />
+        <.topbar session={@session} tracing_session={@tracing_session} survey_nudge={@survey_nudge} />
 
         <div class="relative flex flex-1 overflow-y-hidden">
           <.sidebar
             active_nav={@active_nav}
             session={@session}
-            mcp_status={@mcp_status}
+            mcp_agents={@mcp_agents}
+            tracing_running?={match?(%Tracer.Session{status: :running}, @tracing_session)}
           />
 
           <main class="min-w-lg relative flex-1 overflow-y-auto">
@@ -39,19 +44,22 @@ defmodule VoyagerWeb.Components.Shell do
     """
   end
 
-  attr :session, Session, required: true
-  attr :mcp_status, :map, default: %{alive?: false, url: nil}
+  attr :session, Session, default: nil
   attr :tracing_session, Tracer.Session, default: nil
+  attr :settings_link?, :boolean, default: true
+  attr :survey_nudge, :atom, default: :none
 
-  defp topbar(assigns) do
+  def topbar(assigns) do
     ~H"""
     <div class="bg-base-100 border-base-300 min-h-14 grid-cols-[auto_1fr_auto] z-10 grid flex-none items-center gap-4 border-b px-4">
       <.brand />
       <div class="@container/nav-status flex min-w-0 items-center gap-3">
-        <.node_indicator session={@session} />
-        <.tracing_indicator session={@tracing_session} connected_node={@session.node} />
+        <.node_indicator :if={@session} session={@session} />
+        <.tracing_indicator :if={@session} session={@tracing_session} connected_node={@session.node} />
+        <SurveyComponents.survey_button on_open="open-survey" nudge={@survey_nudge} />
       </div>
       <.link
+        :if={@settings_link?}
         href={~p"/settings"}
         id="open-settings"
         title="Settings"
@@ -59,24 +67,6 @@ defmodule VoyagerWeb.Components.Shell do
       >
         <.icon name="icon-settings" class="toolbar-icon" />
       </.link>
-    </div>
-    """
-  end
-
-  @doc """
-  Renders the topbar used by the settings page, showing the brand mark.
-  """
-  attr :tracing_session, Tracer.Session, default: nil
-
-  def settings_topbar(assigns) do
-    ~H"""
-    <div class="navbar bg-base-100 border-base-300 min-h-14 z-10 flex-none gap-3 border-b px-4">
-      <div class="navbar-start gap-3">
-        <.brand />
-      </div>
-      <div class="navbar-end @container/nav-status min-w-0">
-        <.tracing_indicator session={@tracing_session} />
-      </div>
     </div>
     """
   end
@@ -89,20 +79,22 @@ defmodule VoyagerWeb.Components.Shell do
   defp tracing_indicator(assigns) do
     assigns =
       assign(assigns,
-        tone: TracingComponents.tone(assigns.session, assigns.connected_node),
+        tone: TracingComponents.tone(assigns.session),
+        other_node?: TracingComponents.other_node?(assigns.session, assigns.connected_node),
         state: TracingComponents.state(assigns.session)
       )
 
     ~H"""
-    <.tooltip id="tracing-indicator-tip" position="bottom" class="shrink-0">
+    <.tooltip id="tracing-indicator-tip" position="bottom" class="shrink-0" tip_class="!max-w-lg">
       <.link
         navigate={tracing_session_path(@session, @connected_node)}
         id="tracing-indicator"
         data-tone={@tone}
+        data-other-node={@other_node?}
         aria-label={"Open the #{@state} tracing session, #{Formatters.format_integer(@session.traces)} traces captured"}
         class={[
           "flex items-center gap-2 rounded-lg border py-1 pr-1 pl-2.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2",
-          TracingComponents.tone_class(@tone, :chip)
+          TracingComponents.tone_class(if(@other_node?, do: :other_node, else: @tone), :chip)
         ]}
       >
         <span class="relative flex h-1.5 w-1.5 shrink-0">
@@ -147,7 +139,7 @@ defmodule VoyagerWeb.Components.Shell do
             <dt class="text-base-content/60">Node</dt>
             <dd id="tracing-indicator-node" class="font-mono">{@session.node}</dd>
             <dd
-              :if={@tone == :other_node}
+              :if={@other_node?}
               id="tracing-indicator-other-node"
               role="note"
               class="alert alert-info col-span-2 my-1 gap-1.5 px-2 py-1.5 text-xs"
@@ -163,7 +155,7 @@ defmodule VoyagerWeb.Components.Shell do
             <dd
               :if={@session.stop_reason}
               id="tracing-indicator-reason"
-              class={if @tone == :failed, do: "text-warning", else: nil}
+              class={@tone != :open && TracingComponents.tone_class(@tone, :label)}
             >
               {TracingComponents.stop_reason_label(@session.stop_reason)}
             </dd>
@@ -196,38 +188,42 @@ defmodule VoyagerWeb.Components.Shell do
     """
   end
 
-  @feedback_url "https://github.com/software-mansion/voyager/issues/new/choose"
+  attr :on_open, :string, required: true
 
-  defp feedback_link(assigns) do
-    assigns = assign(assigns, :feedback_url, @feedback_url)
-
+  defp feedback_button(assigns) do
     ~H"""
-    <.tooltip id="sidebar-feedback-tip" position="top" class="w-full">
-      <a
-        id="sidebar-feedback"
-        href={@feedback_url}
-        target="_blank"
-        rel="noopener noreferrer"
-        aria-label="Feedback"
-        class="sidebar-nav-row text-base-content/70 flex w-full items-center justify-start gap-2 rounded-md px-2 py-1.5 hover:text-base-content"
-      >
-        <.icon name="icon-message-square-share" class="toolbar-icon shrink-0" />
-        <span class="sidebar-label font-mono truncate text-xs">Feedback</span>
-      </a>
-      <:content>Share your feedback with us here!</:content>
-    </.tooltip>
+    <button
+      type="button"
+      id="sidebar-feedback"
+      phx-click={JS.push_focus() |> JS.push(@on_open)}
+      aria-label="Feedback"
+      aria-haspopup="dialog"
+      phx-hook="Tooltip"
+      data-tooltip-target="#sidebar-feedback-tip"
+      data-tooltip-position="right"
+      data-tooltip-interactive="false"
+      data-tooltip-show-when="sidebar-compact"
+      class="sidebar-nav-row text-base-content/70 flex w-full cursor-pointer items-center justify-start gap-2 rounded-md px-2 py-1.5 hover:text-base-content"
+    >
+      <.icon name="icon-message-square-share" class="toolbar-icon shrink-0" />
+      <span class="sidebar-label font-mono truncate text-xs">Feedback</span>
+    </button>
+    <.tooltip_portal id="sidebar-feedback">Feedback</.tooltip_portal>
     """
   end
 
-  attr :status, :map, required: true
+  attr :agents, McpAgents, required: true
 
   defp mcp_status_indicator(assigns) do
+    assigns = assign(assigns, :rows, status_rows(assigns.agents))
+
     ~H"""
     <.tooltip
-      id={"mcp-status-tip-#{@status.alive?}-#{:erlang.phash2(@status.url)}"}
+      id={"mcp-status-tip-#{@agents.server.alive?}-#{:erlang.phash2(@agents.server.url)}"}
       interactive
       position="top"
       class="w-full"
+      tip_class="w-80 max-w-80"
     >
       <div
         id="mcp-status"
@@ -235,54 +231,108 @@ defmodule VoyagerWeb.Components.Shell do
       >
         <span class="relative inline-flex shrink-0">
           <.icon name="icon-brain" class="text-base-content/70 size-4" />
-          <span class="absolute -right-0.5 -bottom-0.5 flex h-1.5 w-1.5">
-            <span
-              :if={@status.alive?}
-              class="bg-success absolute inline-flex h-full w-full animate-ping rounded-full opacity-75"
-            ></span>
-            <span class={[
-              "relative inline-flex h-1.5 w-1.5 rounded-full",
-              if(@status.alive?, do: "bg-success", else: "bg-error")
-            ]}></span>
+          <span class="absolute -right-0.5 -bottom-0.5 flex">
+            <McpComponents.status_dot agents={@agents} />
           </span>
         </span>
-        <span class="sidebar-label font-mono text-base-content/70 truncate text-xs">
-          MCP {if @status.alive?, do: "running", else: "stopped"}
-        </span>
+        <span class="sidebar-label font-mono text-base-content/70 truncate text-xs">AI agents</span>
       </div>
       <:content>
-        <%= if @status.alive? do %>
-          <div>
-            <span>
-              MCP server is running at
-            </span>
-            <div class="flex items-center gap-1">
-              <span id="mcp-status-url" class="font-mono">{@status.url}</span>
-              <.copy_button
-                id="mcp-status-copy"
-                target="#mcp-status-url"
-                icon_only
-                class="btn-xs text-base-content/70 shrink-0 hover:text-base-content"
-              />
-            </div>
-          </div>
-        <% else %>
+        <div :if={!@agents.server.alive?} id="mcp-status-stopped">
           MCP server is not active. It can be enabled and configured in Settings.
           <.link
-            href={~p"/settings"}
+            href={~p"/settings#mcp-server"}
             class="text-primary mt-2 flex w-fit items-center gap-1 font-medium underline-offset-2 hover:underline"
           >
             Open Settings
           </.link>
-        <% end %>
+        </div>
+        <div :if={@agents.server.alive?} id="mcp-status-running" class="flex flex-col gap-3 py-1">
+          <div class="flex items-center justify-between gap-3">
+            <span id="mcp-status-headline" class="text-sm font-semibold">
+              {status_headline(Enum.count(@rows, & &1.recent?))}
+            </span>
+            <span class="flex items-center gap-0.5">
+              <span class="font-mono text-base-content/70">
+                {McpComponents.short_url(@agents.server.url)}
+              </span>
+              <span id="mcp-status-url" class="hidden">{@agents.server.url}</span>
+              <.copy_button
+                id="mcp-status-copy"
+                target="#mcp-status-url"
+                label="Copy MCP URL"
+                icon_only
+                size={:sm}
+                class="text-base-content/70 shrink-0 hover:text-base-content"
+              />
+            </span>
+          </div>
+          <ul :if={@rows != []} id="mcp-status-agents" class="flex flex-col gap-2.5">
+            <li
+              :for={row <- @rows}
+              id={"mcp-status-agent-#{row.key}"}
+              class="flex items-center gap-2.5"
+            >
+              <McpComponents.agent_logo id={row.agent_id} active />
+              <span class="min-w-0 flex-1 truncate text-sm">
+                {row.name}
+                <span :if={row.version} class="font-mono text-base-content/70 text-xs">
+                  {row.version}
+                </span>
+              </span>
+              <McpComponents.recently_used :if={row.recent?} />
+              <span :if={!row.recent?} class="text-base-content/70 text-xs">Added</span>
+            </li>
+          </ul>
+          <p :if={@rows == []} id="mcp-status-empty" class="text-base-content/70">
+            No coding agent set up yet.
+          </p>
+          <div class="border-base-content/10 border-t"></div>
+          <.link
+            id="mcp-status-settings"
+            href={~p"/settings#mcp-server"}
+            class="text-primary w-fit font-medium underline-offset-2 hover:underline"
+          >
+            {if @rows == [], do: "Set up agents", else: "MCP settings"}
+          </.link>
+        </div>
       </:content>
     </.tooltip>
     """
   end
 
+  defp status_rows(%McpAgents{agents: agents, recent: recent}) do
+    names = Map.new(agents, &{&1.id, &1.name})
+
+    recent_rows =
+      Enum.map(recent, fn client ->
+        %{
+          key: client.agent_id || :erlang.phash2(client.name),
+          agent_id: client.agent_id,
+          name: Map.get(names, client.agent_id, client.name),
+          version: client.version,
+          recent?: true
+        }
+      end)
+
+    recent_ids = MapSet.new(recent, & &1.agent_id)
+
+    added_rows =
+      for agent <- agents, agent.status == :added, agent.id not in recent_ids do
+        %{key: agent.id, agent_id: agent.id, name: agent.name, version: nil, recent?: false}
+      end
+
+    Enum.uniq_by(recent_rows, & &1.key) ++ added_rows
+  end
+
+  defp status_headline(0), do: "MCP server running"
+  defp status_headline(1), do: "1 agent used recently"
+  defp status_headline(count), do: "#{count} agents used recently"
+
   attr :active_nav, :atom, default: nil
   attr :session, Session, required: true
-  attr :mcp_status, :map, default: %{alive?: false, url: nil}
+  attr :mcp_agents, McpAgents, default: %McpAgents{}
+  attr :tracing_running?, :boolean, default: false
 
   defp sidebar(assigns) do
     ~H"""
@@ -298,6 +348,7 @@ defmodule VoyagerWeb.Components.Shell do
           active={@active_nav == page.feature}
           navigate={UrlHook.without_back_arrow(node_path(@session, page.path))}
           label={page.label}
+          live_dot={page.feature == :tracing and @tracing_running?}
         >
           <:icon>
             <.icon name={page.icon} class={["toolbar-icon", page[:icon_class]]} />
@@ -322,13 +373,13 @@ defmodule VoyagerWeb.Components.Shell do
       </ul>
 
       <div class="mb-2.5 flex flex-none flex-col p-3 pb-0">
-        <.feedback_link />
+        <.feedback_button on_open="open-feedback" />
       </div>
 
       <div class="border-base-content/10 border-t mx-[length:var(--sidebar-compact-pad)]"></div>
 
       <div class="flex flex-none flex-col gap-1 p-3">
-        <.mcp_status_indicator status={@mcp_status} />
+        <.mcp_status_indicator agents={@mcp_agents} />
       </div>
     </aside>
     """
@@ -386,11 +437,11 @@ defmodule VoyagerWeb.Components.Shell do
       path: "ets-tables",
       label: "ETS Tables",
       icon: "icon-database-search"
-    }
+    },
+    %{feature: :tracing, path: "tracing", label: "Tracing", icon: "icon-binoculars"}
   ]
 
   @coming_soon_pages [
-    %{feature: :tracing, path: "tracing", label: "Tracing", icon: "icon-binoculars"},
     %{feature: :sockets, path: "sockets", label: "Sockets", icon: "icon-plug"},
     %{feature: :ports, path: "ports", label: "Ports", icon: "icon-ethernet-port"},
     %{feature: :charts, path: "charts", label: "Charts", icon: "icon-chart-column"},
@@ -399,6 +450,13 @@ defmodule VoyagerWeb.Components.Shell do
       path: "memory-allocators",
       label: "Memory Allocators",
       icon: "icon-memory-stick"
+    },
+    %{feature: :logs, path: "logs", label: "Logs", icon: "icon-scroll-text"},
+    %{
+      feature: :cluster_view,
+      path: "cluster-view",
+      label: "Cluster View",
+      icon: "icon-graph-star"
     }
   ]
 
@@ -410,6 +468,7 @@ defmodule VoyagerWeb.Components.Shell do
   attr :navigate, :any, required: true
   attr :label, :string, required: true
   attr :coming_soon, :boolean, default: false
+  attr :live_dot, :boolean, default: false
   slot :icon, required: true
 
   defp nav_item(assigns) do
@@ -425,7 +484,14 @@ defmodule VoyagerWeb.Components.Shell do
         data-tooltip-interactive="false"
         data-tooltip-show-when="sidebar-compact"
       >
-        {render_slot(@icon)}
+        <span class="relative inline-flex">
+          {render_slot(@icon)}
+          <span :if={@live_dot} id={"#{@id}-live"} class="size-2 absolute -top-0.5 -right-0.5 flex">
+            <span class="bg-success absolute inline-flex h-full w-full animate-ping rounded-full opacity-75"></span>
+            <span class="bg-success size-2 relative inline-flex rounded-full"></span>
+            <span class="sr-only">Running</span>
+          </span>
+        </span>
         <span class="sidebar-label flex-1 truncate">{@label}</span>
         <span :if={@coming_soon} class="sidebar-badge badge badge-primary badge-soft badge-xs">
           Soon

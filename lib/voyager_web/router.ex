@@ -23,8 +23,10 @@ defmodule VoyagerWeb.Router do
       layout: {VoyagerWeb.Layouts, :connect},
       on_mount: [
         {VoyagerWeb.Hooks.NodeSessionHook, :observe_node_session},
+        {VoyagerWeb.Hooks.DemoNodeHook, :notify_stopped},
         VoyagerWeb.Hooks.OnboardingHook,
-        VoyagerWeb.Hooks.AppUpdateHook
+        VoyagerWeb.Hooks.AppUpdateHook,
+        VoyagerWeb.Hooks.SurveyHook
       ] do
       live "/", ConnectLive, :index
     end
@@ -33,7 +35,9 @@ defmodule VoyagerWeb.Router do
       layout: {VoyagerWeb.Layouts, :settings},
       session: {VoyagerWeb.Hooks.UrlHook, :referer_session, []},
       on_mount: [
-        VoyagerWeb.Hooks.McpStatusHook,
+        {VoyagerWeb.Hooks.NodeSessionHook, :observe_node_session},
+        VoyagerWeb.Hooks.DemoNodeHook,
+        VoyagerWeb.Hooks.McpAgentsHook,
         VoyagerWeb.Hooks.TracingStatusHook,
         VoyagerWeb.Hooks.AppUpdateHook
       ] do
@@ -46,9 +50,10 @@ defmodule VoyagerWeb.Router do
       on_mount: [
         {VoyagerWeb.Hooks.NodeSessionHook, :require_connected_node},
         VoyagerWeb.Hooks.OnboardingHook,
-        VoyagerWeb.Hooks.McpStatusHook,
+        VoyagerWeb.Hooks.McpAgentsHook,
         VoyagerWeb.Hooks.TracingStatusHook,
-        VoyagerWeb.Hooks.AppUpdateHook
+        VoyagerWeb.Hooks.AppUpdateHook,
+        VoyagerWeb.Hooks.SurveyHook
       ] do
       live "/node/:node", NodeInfoLive, :index
       live "/node/:node/supervision-tree", SupervisionTreeLive, :index
@@ -57,12 +62,14 @@ defmodule VoyagerWeb.Router do
 
       live "/node/:node/ets-tables", EtsTablesLive, :index
       live "/node/:node/ets-tables/:table", EtsTableLive, :show
-      live "/node/:node/tracing", ComingSoon.TracingLive, :index
+      live "/node/:node/tracing", TracingSessionsLive, :index
       live "/node/:node/tracing/:id", TracingSessionLive, :show
       live "/node/:node/sockets", ComingSoon.SocketsLive, :index
       live "/node/:node/ports", ComingSoon.PortsLive, :index
       live "/node/:node/charts", ComingSoon.ChartsLive, :index
       live "/node/:node/memory-allocators", ComingSoon.MemoryAllocatorsLive, :index
+      live "/node/:node/logs", ComingSoon.LogsLive, :index
+      live "/node/:node/cluster-view", ComingSoon.ClusterViewLive, :index
     end
   end
 
