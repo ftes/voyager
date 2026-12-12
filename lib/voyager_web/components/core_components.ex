@@ -180,6 +180,7 @@ defmodule VoyagerWeb.CoreComponents do
   attr :align, :atom, default: :start, values: [:start, :end]
   attr :side, :atom, default: :bottom, values: [:top, :bottom]
   attr :disabled, :boolean, default: false
+  attr :ghost, :boolean, default: false, doc: "no border or fill, inside another field's border"
 
   def select(%{field: %Phoenix.HTML.FormField{} = field} = assigns) do
     assigns
@@ -218,7 +219,10 @@ defmodule VoyagerWeb.CoreComponents do
         phx-keydown={close_select(@id)}
         phx-key="Escape"
         aria-labelledby={"#{@id}-label #{@id}-value"}
-        class="select select-bordered select-sm select-caret font-mono w-full cursor-pointer list-none pr-8 text-left text-xs font-normal"
+        class={[
+          "select select-bordered select-sm select-caret font-mono w-full cursor-pointer list-none pr-8 text-left text-xs font-normal",
+          @ghost && "select-ghost"
+        ]}
       >
         <span id={"#{@id}-value"}>{@current_label}</span>
       </summary>
@@ -687,6 +691,7 @@ defmodule VoyagerWeb.CoreComponents do
   attr :errors, :list, default: []
   attr :class, :any, default: nil
   attr :field, Phoenix.HTML.FormField
+  attr :float_errors, :boolean, default: false, doc: "errors overlay the space below the input"
 
   attr :rest, :global,
     include:
@@ -748,9 +753,26 @@ defmodule VoyagerWeb.CoreComponents do
     """
   end
 
-  def input(assigns) do
+  def input(%{type: "textarea"} = assigns) do
     ~H"""
-    <div class="w-full">
+    <div class={["w-full", @float_errors && "relative"]}>
+      <textarea
+        id={@id}
+        name={@name}
+        class={["textarea w-full", @errors != [] && "textarea-error", @class]}
+        {@rest}
+      >{Phoenix.HTML.Form.normalize_value("textarea", @value)}</textarea>
+      <.field_errors errors={@errors} float={@float_errors} />
+    </div>
+    """
+  end
+
+  def input(assigns) do
+    # WebKit lays its own completions over a text input, in the desktop app too.
+    assigns = update(assigns, :rest, &Map.merge(%{autocomplete: "off", spellcheck: "false"}, &1))
+
+    ~H"""
+    <div class={["w-full", @float_errors && "relative"]}>
       <input
         type={@type}
         id={@id}
@@ -764,6 +786,58 @@ defmodule VoyagerWeb.CoreComponents do
         ]}
         {@rest}
       />
+      <.field_errors errors={@errors} float={@float_errors} />
+    </div>
+    """
+  end
+
+  @doc """
+  Renders a number input and its unit picker inside one field border, wired to two form fields.
+
+  Units are `{label, value}` pairs, or a list of values used as both.
+  """
+  attr :field, Phoenix.HTML.FormField, required: true
+  attr :unit_field, Phoenix.HTML.FormField, required: true
+  attr :units, :list, required: true
+  attr :side, :atom, default: :bottom, values: [:top, :bottom], doc: "where the unit list opens"
+  attr :float_errors, :boolean, default: false, doc: "errors overlay the space below the input"
+  attr :rest, :global, include: ~w(max min placeholder step)
+
+  def input_with_units(assigns) do
+    assigns = assign(assigns, :errors, Enum.map(assigns.field.errors, &translate_error/1))
+
+    ~H"""
+    <div class={["w-full", @float_errors && "relative"]}>
+      <div class={["input input-bordered w-full pr-1", @errors != [] && "input-error"]}>
+        <input
+          type="number"
+          id={@field.id}
+          name={@field.name}
+          value={Phoenix.HTML.Form.normalize_value("number", @field.value)}
+          class="no-spinner grow"
+          {@rest}
+        />
+        <span id={"#{@unit_field.id}-label"} class="sr-only">Unit</span>
+        <.select
+          field={@unit_field}
+          options={@units}
+          align={:end}
+          side={@side}
+          class="border-base-content/10 w-16 shrink-0 border-l"
+          ghost
+        />
+      </div>
+      <.field_errors errors={@errors} float={@float_errors} />
+    </div>
+    """
+  end
+
+  attr :errors, :list, required: true
+  attr :float, :boolean, required: true
+
+  defp field_errors(assigns) do
+    ~H"""
+    <div :if={@errors != []} class={@float && "absolute top-full left-0 w-full"}>
       <p :for={error <- @errors} class="font-mono text-error mt-1.5 text-xs first-letter:uppercase">
         {error}
       </p>
@@ -774,6 +848,63 @@ defmodule VoyagerWeb.CoreComponents do
   defp copy_icon_class(true, :sm), do: "toolbar-icon-sm"
   defp copy_icon_class(true, _size), do: "toolbar-icon"
   defp copy_icon_class(false, _size), do: "size-4"
+
+  @doc "Segmented radio group for a set of mutually exclusive options."
+  attr :id, :string, default: nil
+  attr :name, :string, required: true
+  attr :value, :any, required: true, doc: "Currently selected value (compared as a string)"
+
+  attr :options, :list,
+    required: true,
+    doc: "List of `%{value:, label:, id: (optional), describedby: (optional)}` maps"
+
+  attr :disabled, :boolean, default: false
+  attr :required, :boolean, default: false
+  attr :size, :string, default: "xs", doc: "DaisyUI button size class (xs, sm, md, lg)"
+  attr :full_width, :boolean, default: false
+  attr :tiles, :boolean, default: false, doc: "separate bordered tiles instead of a joined bar"
+  attr :class, :any, default: nil
+
+  def segmented(assigns) do
+    ~H"""
+    <div id={@id} class={[if(@tiles, do: "flex gap-2", else: "join"), @class]}>
+      <input
+        :for={opt <- @options}
+        type="radio"
+        name={@name}
+        value={opt.value}
+        id={opt[:id]}
+        aria-label={opt.label}
+        aria-describedby={opt[:describedby]}
+        checked={to_string(@value) == to_string(opt.value)}
+        disabled={@disabled}
+        required={@required}
+        class={[
+          "btn-#{@size} btn font-mono",
+          @full_width && "flex-1",
+          segmented_radio_class(@tiles, @disabled, to_string(@value) == to_string(opt.value))
+        ]}
+      />
+    </div>
+    """
+  end
+
+  # WebKit drops :focus-visible when arrow keys move between radios, so the outline is on :focus.
+  defp segmented_radio_class(true = _tiles?, _disabled?, _active?) do
+    "focus:outline-primary focus:outline-2 focus:outline-offset-2 rounded-field border-base-300 bg-base-100 text-base-content font-medium shadow-none checked:border-primary checked:bg-primary/10 checked:text-primary disabled:opacity-60 not-checked:hover:border-base-content/40"
+  end
+
+  defp segmented_radio_class(false = _tiles?, disabled?, active?) do
+    [
+      "join-item btn-soft text-xs transition-opacity",
+      "checked:text-primary-content",
+      if(disabled? && active?,
+        do: "!opacity-100 !bg-base-content/20 !text-primary-content",
+        else: "text-base-content/70 disabled:text-base-content/70"
+      ),
+      disabled? && !active? && "opacity-40"
+    ]
+  end
 
   @doc "Interpolates a changeset error's `%{count}`-style placeholders."
   @spec translate_error({String.t(), keyword()}) :: String.t()

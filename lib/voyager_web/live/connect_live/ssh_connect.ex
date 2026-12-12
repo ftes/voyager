@@ -17,6 +17,7 @@ defmodule VoyagerWeb.ConnectLive.SshConnect do
   alias VoyagerWeb.ConnectLive.RecentConnections
   alias VoyagerWeb.ConnectLive.SecretVisibility
   alias VoyagerWeb.ConnectLive.SshConfigImport
+  alias VoyagerWeb.Formatters
   alias VoyagerWeb.FormSchemas.SshConnectionParams
 
   @id_prefix "ssh-"
@@ -162,7 +163,7 @@ defmodule VoyagerWeb.ConnectLive.SshConnect do
           <label class="font-mono tracking-label text-base-content/70 mb-1.5 block text-xs uppercase">
             Authentication
           </label>
-          <ConnectComponents.segmented
+          <.segmented
             name="ssh[auth_method]"
             value={@current_auth_method}
             disabled={@disabled?}
@@ -367,7 +368,7 @@ defmodule VoyagerWeb.ConnectLive.SshConnect do
           </div>
         </div>
         <span class="font-mono text-base-content/70 shrink-0 self-center text-xs">
-          {ConnectComponents.relative_time(@conn.last_connected_at)}
+          {Formatters.format_relative_time(@conn.last_connected_at)}
         </span>
       </button>
 

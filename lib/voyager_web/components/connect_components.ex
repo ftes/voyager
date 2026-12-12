@@ -169,8 +169,6 @@ defmodule VoyagerWeb.ConnectComponents do
         field={@field}
         type={@type}
         placeholder={@placeholder}
-        autocomplete="off"
-        spellcheck="false"
         disabled={@disabled}
         class="font-mono text-sm"
         {@rest}
@@ -263,8 +261,6 @@ defmodule VoyagerWeb.ConnectComponents do
           field={@field}
           type={if @shown, do: "text", else: "password"}
           placeholder="••••••••••••••••"
-          autocomplete="off"
-          spellcheck="false"
           disabled={@disabled}
           class="font-mono pr-10 text-sm"
         />
@@ -888,54 +884,6 @@ defmodule VoyagerWeb.ConnectComponents do
     "#{user}#{host.host_name || host.alias}#{port}"
   end
 
-  @doc "Segmented radio group for a set of mutually exclusive options."
-  attr :name, :string, required: true
-  attr :value, :any, required: true, doc: "Currently selected value (compared as a string)"
-  attr :options, :list, required: true, doc: "List of `%{value:, label:, id: (optional)}` maps"
-  attr :disabled, :boolean, default: false
-  attr :size, :string, default: "xs", doc: "DaisyUI button size class (xs, sm, md, lg)"
-  attr :full_width, :boolean, default: false
-  attr :class, :any, default: nil
-
-  def segmented(assigns) do
-    ~H"""
-    <div class={["join", @class]}>
-      <input
-        :for={opt <- @options}
-        type="radio"
-        name={@name}
-        value={opt.value}
-        id={opt[:id]}
-        aria-label={opt.label}
-        checked={to_string(@value) == to_string(opt.value)}
-        disabled={@disabled}
-        class={
-          segmented_radio_class(
-            @disabled,
-            to_string(@value) == to_string(opt.value),
-            @size,
-            @full_width
-          )
-        }
-      />
-    </div>
-    """
-  end
-
-  defp segmented_radio_class(disabled?, active?, size, full_width?) do
-    [
-      "join-item btn btn-soft font-mono text-xs transition-opacity",
-      "btn-#{size}",
-      if(full_width?, do: "flex-1"),
-      "checked:text-primary-content",
-      if(disabled? && active?,
-        do: "!opacity-100 !bg-base-content/20 !text-primary-content",
-        else: "text-base-content/70 disabled:text-base-content/70"
-      ),
-      disabled? && !active? && "opacity-40"
-    ]
-  end
-
   attr :name, :string, required: true
   attr :value, :any, required: true
   attr :disabled, :boolean, default: false
@@ -951,6 +899,26 @@ defmodule VoyagerWeb.ConnectComponents do
         %{value: "shortnames", label: "--sname"}
       ]}
     />
+    """
+  end
+
+  @doc "A tab peeking out above the connect card, in a row the card must sit over."
+  attr :id, :string, required: true
+  attr :class, :string, default: nil
+  slot :inner_block, required: true
+
+  def card_tab(assigns) do
+    ~H"""
+    <div
+      id={@id}
+      role="note"
+      class={[
+        "border-primary/30 bg-primary/5 rounded-t-box pb-4.5 flex items-center gap-2 whitespace-nowrap border-2 pt-1.5 pr-1.5 pl-3 text-xs",
+        @class
+      ]}
+    >
+      {render_slot(@inner_block)}
+    </div>
     """
   end
 
@@ -983,17 +951,5 @@ defmodule VoyagerWeb.ConnectComponents do
       </span>
     </button>
     """
-  end
-
-  def relative_time(datetime) do
-    diff = DateTime.diff(DateTime.utc_now(), datetime, :second)
-
-    cond do
-      diff < 60 -> "just now"
-      diff < 3_600 -> "#{div(diff, 60)}m ago"
-      diff < 86_400 -> "#{div(diff, 3_600)}h ago"
-      diff < 604_800 -> "#{div(diff, 86_400)}d ago"
-      true -> Calendar.strftime(datetime, "%b %d")
-    end
   end
 end

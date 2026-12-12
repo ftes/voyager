@@ -44,6 +44,24 @@ defmodule Voyager.Test.TracerFixture do
     :ok
   end
 
+  @doc """
+  Kills the app's `Tracer`, or the `Writer` its supervisor restarts it with, and returns once
+  the Tracer is back.
+  """
+  def restart_tracer!(victim \\ Tracer) do
+    old = Process.whereis(Tracer)
+    # A Tracer killed mid-query takes the shared sandbox connection down with it.
+    _ = :sys.get_state(old)
+    Process.exit(Process.whereis(victim), :kill)
+
+    _ =
+      Stream.repeatedly(fn -> Process.whereis(Tracer) end)
+      |> Enum.find(&(&1 && &1 != old))
+      |> :sys.get_state()
+
+    :ok
+  end
+
   def create!(opts \\ []) do
     {:ok, session} = Tracer.create(:ui, opts)
     session
@@ -82,8 +100,11 @@ defmodule Voyager.Test.TracerFixture do
     session
   end
 
-  def call_traced!(calls, traces) do
-    for _ <- 1..calls, do: Date.leap_year?(~D[2024-01-01])
+  def call_traced!(calls, traces),
+    do: trace_dates!(List.duplicate(~D[2024-01-01], calls), traces)
+
+  def trace_dates!(dates, traces) do
+    Enum.each(dates, &Date.leap_year?/1)
     assert_receive {:session_entries, %{traces: ^traces}, _entries}, 2_000
   end
 
@@ -102,7 +123,7 @@ defmodule Voyager.Test.TracerFixture do
   def put_queued(view) do
     # The broadcast reaches the view before the Tracer handles its next message.
     _ = :sys.get_state(Tracer)
-    render_hook(view, "log-ack", %{})
+    if has_element?(view, "#session-log-ack"), do: render_hook(view, "log-ack", %{})
     send(view.pid, :flush)
   end
 

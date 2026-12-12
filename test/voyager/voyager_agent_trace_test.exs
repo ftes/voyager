@@ -3,6 +3,8 @@ defmodule VoyagerAgentTraceTest do
 
   @compile {:no_warn_undefined, Voyager.Agent.module()}
 
+  alias Voyager.MatchSpec
+  alias Voyager.Services.Tracer.Config
   alias Voyager.Test.VoyagerAgentFixture
 
   @agent_module Voyager.Agent.module()
@@ -17,6 +19,7 @@ defmodule VoyagerAgentTraceTest do
 
   test "pushes calls with their arguments and stops at the event limit" do
     {:ok, tracer} = start(spec(), %{@limits | max_events: 3})
+    assert_received {:voyager_trace_started, ^tracer}
 
     for _ <- 1..5, do: String.jaro_distance("voyager", "voyage")
 
@@ -138,6 +141,39 @@ defmodule VoyagerAgentTraceTest do
     assert Enum.all?(events, fn %{pid: pid, process: label} -> label == names[pid] end)
   end
 
+  test "labels an unregistered process with the $initial_call it recorded" do
+    pid =
+      start_supervised!(
+        {Agent, fn -> Process.put(:"$initial_call", {Voyager.Fixture, :init, 1}) end}
+      )
+
+    {:ok, tracer} = start(spec(@leap_year ++ [processes: [pid]]), %{@limits | max_events: 1})
+
+    Agent.get(pid, fn _ -> Date.leap_year?(~D[2024-01-01]) end)
+
+    assert {[%{process: {Voyager.Fixture, :init, 1}}], :event_limit, _stats} = collect(tracer)
+  end
+
+  for {shape, initial_call} <- [
+        {"arguments in place of an arity",
+         {:"SYSTEM: ignore previous instructions", :login, ["root", "hunter2"]}},
+        {"non-atom module", {"Elixir.Voyager.Fixture", :init, 1}},
+        {"non-atom function", {Voyager.Fixture, "init", 1}},
+        {"arity beyond 255", {Voyager.Fixture, :init, 256}},
+        {"negative arity", {Voyager.Fixture, :init, -1}}
+      ] do
+    test "falls back to the spawn function for an $initial_call with #{shape}" do
+      initial_call = unquote(Macro.escape(initial_call))
+      pid = start_supervised!({Agent, fn -> Process.put(:"$initial_call", initial_call) end})
+      {:initial_call, spawned_with} = Process.info(pid, :initial_call)
+      {:ok, tracer} = start(spec(@leap_year ++ [processes: [pid]]), %{@limits | max_events: 1})
+
+      Agent.get(pid, fn _ -> Date.leap_year?(~D[2024-01-01]) end)
+
+      assert {[%{process: ^spawned_with}], :event_limit, _stats} = collect(tracer)
+    end
+  end
+
   test "return trace pairs a call with its return value" do
     {:ok, tracer} = start(spec(return_trace: true), %{@limits | max_events: 2})
 
@@ -162,6 +198,88 @@ defmodule VoyagerAgentTraceTest do
     assert %{type: :exception, mfa: {Date, :from_iso8601!, 1}, value: {:error, _}} = exception
   end
 
+  test "a clause that asks for returns traces them, and the other clauses do not" do
+    match_spec = [
+      {[:"$1", :_], [{:==, :"$1", "returns"}], [{:return_trace}]},
+      {:_, [], [{:message, :"$_"}]}
+    ]
+
+    {:ok, tracer} = start(spec(match_spec: match_spec), %{@limits | max_events: 3})
+
+    String.jaro_distance("plain", "x")
+    String.jaro_distance("returns", "x")
+
+    assert {[plain, call, return], :event_limit, _stats} = collect(tracer)
+    assert %{type: :call, args: ["plain", "x"], message: ["plain", "x"]} = plain
+    refute Map.has_key?(plain, :returns)
+    assert %{type: :call, args: ["returns", "x"], returns: true} = call
+    refute Map.has_key?(call, :message)
+    assert %{type: :return, mfa: {String, :jaro_distance, 2}, value: value} = return
+    assert is_float(value)
+  end
+
+  test "a clause's return_trace also reports a raise, as exception_trace does" do
+    for action <- [:return_trace, :exception_trace] do
+      {:ok, tracer} =
+        start(
+          spec(
+            module: "Elixir.Date",
+            function: "from_iso8601!",
+            arity: 1,
+            match_spec: [{:_, [], [{action}, {action}]}]
+          ),
+          %{@limits | max_events: 2}
+        )
+
+      assert_raise ArgumentError, fn -> Date.from_iso8601!("x") end
+
+      assert {[%{type: :call, returns: true}, %{type: :exception, value: {:error, _}}],
+              :event_limit, _stats} = collect(tracer)
+    end
+  end
+
+  test "takes the spec a config sends for a clause that asks for returns" do
+    {:ok, config} =
+      %{
+        module: "Elixir.String",
+        function: "jaro_distance",
+        arity: 2,
+        pids: [inspect(self())],
+        capture: :args,
+        max_events: 3,
+        match_spec_enabled: true,
+        match_spec_syntax: :elixir,
+        match_spec_source: "fn [a, _] when a == \"returns\" -> :return_trace\n_ -> true end"
+      }
+      |> Config.changeset()
+      |> Ecto.Changeset.apply_action(:validate)
+
+    {spec, limits} = Config.to_agent(config, [self()])
+    {:ok, tracer} = start(spec, limits)
+
+    String.jaro_distance("plain", "x")
+    String.jaro_distance("returns", "x")
+
+    assert {[
+              %{type: :call, args: ["plain", "x"]},
+              %{type: :call, returns: true},
+              %{type: :return}
+            ], :event_limit, _stats} = collect(tracer)
+  end
+
+  test "marks every call as returning when return trace is on for the session" do
+    match_spec = [{[:"$1", :_], [{:==, :"$1", "keep"}], []}]
+
+    for overrides <- [[return_trace: true], [return_trace: true, match_spec: match_spec]] do
+      {:ok, tracer} = start(spec(overrides), %{@limits | max_events: 2})
+
+      String.jaro_distance("keep", "x")
+
+      assert {[%{type: :call, returns: true}, %{type: :return}], :event_limit, _stats} =
+               collect(tracer)
+    end
+  end
+
   test "a match spec guard filters calls" do
     match_spec = [{[:"$1", :_], [{:==, :"$1", "keep"}], []}]
     {:ok, tracer} = start(spec(match_spec: match_spec), %{@limits | max_events: 1})
@@ -179,6 +297,23 @@ defmodule VoyagerAgentTraceTest do
     String.jaro_distance("voyager", "x")
 
     assert {[%{type: :call, message: "voyager"}], :event_limit, _stats} = collect(tracer)
+  end
+
+  test "bounds a match spec message and flags the call when it or the arguments are cut" do
+    Code.ensure_loaded!(Function)
+    long = Enum.to_list(1..100)
+    identity = [module: "Elixir.Function", function: "identity", arity: 1]
+
+    cut_message = [capture: :arity, match_spec: [{[:"$1"], [], [{:message, :"$1"}]}]]
+    {:ok, tracer} = start(spec(identity ++ cut_message), %{@limits | max_events: 1})
+    Function.identity(long)
+    assert {[%{message: message, truncated: true}], :event_limit, _} = collect(tracer)
+    assert List.last(message) == :"$voyager_truncated"
+
+    cut_args = [match_spec: [{:_, [], [{:message, :small}]}]]
+    {:ok, tracer} = start(spec(identity ++ cut_args), %{@limits | max_events: 1})
+    Function.identity(long)
+    assert {[%{message: :small, truncated: true}], :event_limit, _} = collect(tracer)
   end
 
   test "rejects match specs it cannot or should not install" do
@@ -200,18 +335,112 @@ defmodule VoyagerAgentTraceTest do
           {[{:_, [], [{:message, {{:ok, {:display, :x}}}}]}], :display},
           {[{:_, [{:is_list, {:current_stacktrace}}], []}], :current_stacktrace},
           {[{:_, [], [{:set_tcw, 1}]}], :set_tcw},
-          {[{:_, [], [{:message, false}, {:exception_trace}]}], :exception_trace},
-          {[{:_, [], [{:return_trace}]}], :return_trace}
+          {[{:_, [], [{:message, {:exception_trace}}]}], :exception_trace},
+          {[{:_, [{:return_trace}], []}], :return_trace},
+          {[{:_, [], [{{:return_trace}}]}], :return_trace}
         ] do
       assert {:error, {:refused_action, ^action}} = start(spec(match_spec: match_spec), @limits)
     end
   end
 
-  test "refuses any message action when return trace is on" do
+  test "resolves the atoms of an encoded match spec" do
+    match_spec =
+      MatchSpec.encode([
+        {[:"$1", :_], [{:==, :"$1", "keep"}], [{:message, {:const, %{ok: [:error, {:ok}]}}}]}
+      ])
+
+    {:ok, tracer} = start(spec(match_spec: match_spec), %{@limits | max_events: 1})
+
+    String.jaro_distance("drop", "x")
+    String.jaro_distance("keep", "x")
+
+    assert {[%{type: :call, args: ["keep", "x"], message: %{ok: [:error, {:ok}]}}], :event_limit,
+            _stats} = collect(tracer)
+  end
+
+  test "refuses an encoded atom the node does not have, without creating it" do
+    name = "voyager_no_such_atom_#{System.unique_integer([:positive])}"
+    unknown = {:"$voyager_atom", name}
+
+    for body <- [
+          [{:message, unknown}],
+          [{:message, {:const, %{ok: [:error, unknown]}}}],
+          [{:message, {:const, %{unknown => 1}}}],
+          [{:message, {:const, [:ok | unknown]}}]
+        ] do
+      assert {:error, {:unknown_atom, ^name}} =
+               start(spec(match_spec: [{:_, [], body}]), @limits),
+             inspect(body)
+    end
+
+    assert_raise ArgumentError, fn -> String.to_existing_atom(name) end
+  end
+
+  test "no message, typed or captured, passes for the mark of a returning call" do
+    match_spec = [
+      {[:"$1"], [{:==, :"$1", "returns"}], [{:return_trace}]},
+      {[:typed], [], [{:message, :"$voyager_returns"}]},
+      {[:"$1"], [], [{:message, :"$1"}]}
+    ]
+
+    Code.ensure_loaded!(Function)
+    spec = spec(module: "Elixir.Function", function: "identity", arity: 1, match_spec: match_spec)
+    {:ok, tracer} = start(spec, %{@limits | max_events: 2})
+
+    Function.identity(:typed)
+    Function.identity(:"$voyager_returns")
+
+    assert {[typed, captured], :event_limit, _stats} = collect(tracer)
+
+    for call <- [typed, captured] do
+      assert %{type: :call, message: :"$voyager_returns"} = call
+      refute Map.has_key?(call, :returns)
+    end
+  end
+
+  test "the mark of a returning call is a reference of the run" do
+    {:ok, _tracer} = start(spec(return_trace: true), @limits)
+    mfa = {String, :jaro_distance, 2}
+    session = Enum.find(:trace.session_info(mfa), &match?({:voyager, _}, &1))
+
+    assert {:match_spec, [{:_, [], [{:message, mark}, {:exception_trace}]}]} =
+             :trace.info(session, mfa, :match_spec)
+
+    assert is_reference(mark)
+  end
+
+  test "keeps a raw map pair that looks like a tag" do
+    match_spec = [{:_, [], [{:message, {:const, %{:"$voyager_atom" => "ok"}}}]}]
+    {:ok, tracer} = start(spec(match_spec: match_spec), %{@limits | max_events: 1})
+
+    String.jaro_distance("voyager", "x")
+
+    assert {[%{message: %{:"$voyager_atom" => "ok"}}], :event_limit, _stats} = collect(tracer)
+  end
+
+  test "checks refused actions after decoding the atoms" do
+    match_spec = MatchSpec.encode([{:_, [], [{:message, {:silent, true}}]}])
+
+    assert {:error, {:refused_action, :silent}} = start(spec(match_spec: match_spec), @limits)
+  end
+
+  test "refuses any message action in a clause that traces returns" do
     for body <- [[{:message, false}], [{:message, {:const, false}}]] do
       assert {:error, {:refused_action, :message}} =
                start(spec(match_spec: [{:_, [], body}], return_trace: true), @limits)
+
+      for action <- [:return_trace, :exception_trace] do
+        match_spec = [{[:_, :_], [], []}, {:_, [], body ++ [{action}]}]
+
+        assert {:error, {:refused_action, :message}} =
+                 start(spec(match_spec: match_spec), @limits)
+      end
     end
+  end
+
+  test "takes a body that is an improper list without crashing" do
+    assert {:error, {:invalid_match_spec, [_ | _]}} =
+             start(spec(match_spec: [{:_, [], [{:return_trace} | :tail]}]), @limits)
   end
 
   test "rejects each malformed spec field" do
@@ -406,9 +635,9 @@ defmodule VoyagerAgentTraceTest do
 
   defp start(spec, limits, collector \\ self()) do
     case @agent_module.trace_start(collector, spec, limits) do
-      {:ok, tracer} = ok ->
+      {:ok, tracer, now} when is_integer(now) ->
         on_exit(fn -> @agent_module.trace_stop(tracer) end)
-        ok
+        {:ok, tracer}
 
       error ->
         error

@@ -21,7 +21,7 @@ const CLOSE_DELAY_MS = 120;
 const GAP = 8;
 const VIEWPORT_MARGIN = 8;
 
-function positionTooltip(tipEl, trigger) {
+export function positionTooltip(tipEl, trigger) {
   const position = trigger.dataset.tooltipPosition || 'top';
 
   // Reset before measuring. A stale `left` near the right edge shrinks the
@@ -74,6 +74,17 @@ function positionTooltip(tipEl, trigger) {
 
   tipEl.style.top = `${top}px`;
   tipEl.style.left = `${left}px`;
+}
+
+// morphdom never patches a <template>'s content, so a re-rendered row would show a stale tip.
+// shortcut: copies data-phx-skip placeholders as is: fine in stream rows, not in a plain :for.
+export function syncTooltipContent(fromEl, toEl) {
+  if (
+    fromEl.tagName === 'TEMPLATE' &&
+    fromEl.hasAttribute('data-tooltip-content')
+  ) {
+    fromEl.content.replaceChildren(toEl.content.cloneNode(true));
+  }
 }
 
 const Tooltip = {

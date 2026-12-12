@@ -11,8 +11,15 @@ paths:
 - Icons are SVGs in `assets/css/icons/`, rendered with `<.icon name="icon-{file}" class="size-4">`.
   An icon is a CSS mask on `currentColor`: color it with `text-*`, never `bg-*`. The name must
   match an existing SVG, or it renders as an empty span
+- Pick-one controls use `<.segmented>` from `core_components.ex`, or
+  `SettingsComponents.choice_setting/1` for a settings card; both carry the shared checked and
+  hover colours
 - Form inputs use `<.input>` from `core_components.ex`. A custom `class` replaces the default
   classes, so it must style the input fully
+- A pid is shown with `<.display_pid pid={pid}>`, or `<.pid_link>` when it links to the process
+- A term the user sees or types (module, function, registered name) follows the term syntax
+  setting: print it with `Formatters.format_term/1`, read typed text in the syntax
+  `Voyager.Services.TermSyntax.current/0` returns
 - `<.flash_group>` is called only from `layouts.ex`
 - Key elements (forms, buttons, panels) get unique DOM ids; tests select on them
 

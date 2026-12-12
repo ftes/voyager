@@ -524,12 +524,14 @@ ets_select_chunk(_Table, _Limit, _Budget, _Cont) ->
     erlang:error(badarg).
 
 -spec ets_select_spec(ets:tab(), term(), pos_integer(), non_neg_integer(), term()) ->
-                         {ok, ets_chunk()}.
-ets_select_spec(Table, Spec, Limit, Budget, Cont)
+                         {ok, ets_chunk()} | {error, {unknown_atom, binary()}}.
+ets_select_spec(Table, Encoded, Limit, Budget, Cont)
     when is_integer(Budget), Budget >= 0, is_integer(Limit), Limit >= 0 ->
-    case valid_spec(Spec) of
-        true ->
+    case valid_spec(Encoded) andalso decode_atoms(Encoded) of
+        {ok, Spec} ->
             with_bounded_heap(fun() -> do_select(Table, Spec, Limit, Budget, Cont) end);
+        {error, _} = Error ->
+            Error;
         false ->
             erlang:error(badarg)
     end;
@@ -606,8 +608,9 @@ do_select(_Table, Spec, _Limit, Budget, Cont) ->
                     ets:repair_continuation(Cont, Spec)),
                 Budget).
 
-valid_spec([{_Head, Guards, Body}]) when is_list(Guards), is_list(Body) ->
-    true;
+%% `?MAX_MATCH_SPEC_BYTES' comes from `Voyager.MatchSpec.agent_macros/0'.
+valid_spec([{_Head, Guards, Body}] = Spec) when is_list(Guards), is_list(Body) ->
+    erlang:external_size(Spec) =< ?MAX_MATCH_SPEC_BYTES;
 valid_spec(_) ->
     false.
 
@@ -649,12 +652,10 @@ bound_records([Record | Rest], Budget, Truncated, Acc) ->
 -define(TRACE_TIMEOUT, 4_000).
 -define(TRACE_MAX_TIME_MS, 3_600_000).
 -define(TRACE_MAX_BUDGET, 100_000).
--define(TRACE_MAX_MATCH_SPEC_BYTES, 65_536).
 -define(TRACER_TAG, '$voyager_tracer').
 -define(TRACE_NAMES_CAP, 1_000).
 -define(TRACE_MAX_SESSIONS, 5).
 -define(TRACE_MAX_PIDS, 100).
--define(TRACE_MAX_CLAUSES, 10).
 -define(TRACE_SPEC_FIELDS,
         [module, function, arity, processes, capture, scope, return_trace, match_spec]).
 -define(TRACE_LIMITS, [max_events, max_rate, max_time_ms]).
@@ -665,6 +666,8 @@ bound_records([Record | Rest], Budget, Truncated, Acc) ->
          collector :: pid(),
          limits :: trace_limits(),
          budget :: non_neg_integer(),
+         mark :: reference(),
+         time_offset :: integer(),
          buffer = [] :: [map()],
          buffered = 0 :: non_neg_integer(),
          events = 0 :: non_neg_integer(),
@@ -688,7 +691,7 @@ bound_records([Record | Rest], Budget, Truncated, Acc) ->
       max_time_ms => pos_integer(),
       budget := non_neg_integer()}.
 
--spec trace_start(pid(), trace_spec(), trace_limits()) -> {ok, pid()} | {error, term()}.
+-spec trace_start(pid(), trace_spec(), trace_limits()) -> {ok, pid(), integer()} | {error, term()}.
 trace_start(Collector, Spec, Limits) when is_pid(Collector) ->
     case trace_validate(Spec, Limits) of
         {ok, Plan} ->
@@ -735,8 +738,10 @@ trace_validate(Spec, Limits) ->
         #{processes := Processes, scope := Scope, return_trace := ReturnTrace} = Spec,
         {ok, {M, _, _} = MFA} ?= trace_mfa(Spec),
         ok ?= traceable(M, Processes),
-        {ok, MatchSpec} ?= trace_match_spec(maps:get(match_spec, Spec), ReturnTrace),
-        {ok, {MFA, Scope, MatchSpec, Processes, trace_flags(Spec), Limits}}
+        %% A reference of this run, as a traced call can carry any fixed term in its own message.
+        Mark = make_ref(),
+        {ok, MatchSpec} ?= trace_match_spec(maps:get(match_spec, Spec), ReturnTrace, Mark),
+        {ok, {MFA, Scope, MatchSpec, Processes, trace_flags(Spec), Limits, Mark}}
     end.
 
 first_invalid(Fields, Valid) ->
@@ -776,7 +781,7 @@ valid_spec_value(match_spec, undefined) ->
     true;
 valid_spec_value(match_spec, MatchSpec)
     when is_list(MatchSpec), length(MatchSpec) > 0, length(MatchSpec) =< ?TRACE_MAX_CLAUSES ->
-    erlang:external_size(MatchSpec) =< ?TRACE_MAX_MATCH_SPEC_BYTES
+    erlang:external_size(MatchSpec) =< ?MAX_MATCH_SPEC_BYTES
     andalso lists:all(fun({_Head, Guards, Body}) -> is_list(Guards) andalso is_list(Body);
                          (_Clause) -> false
                       end,
@@ -880,36 +885,74 @@ generated_function(Name) ->
             false
     end.
 
-%% Atoms in a match spec are created on the remote when the dist message is decoded.
-trace_match_spec(undefined, ReturnTrace) ->
-    {ok, [{'_', [], return_body(ReturnTrace)}]};
-trace_match_spec(MatchSpec, ReturnTrace) ->
+trace_match_spec(undefined, ReturnTrace, Mark) ->
+    {ok, [{'_', [], return_body(ReturnTrace, Mark)}]};
+trace_match_spec(Encoded, ReturnTrace, Mark) ->
     maybe
-        false ?= refused_action([{Guards, Body} || {_Head, Guards, Body} <- MatchSpec],
-                                refused_actions(ReturnTrace)),
+        {ok, MatchSpec} ?= decode_atoms(Encoded),
+        Clauses = [return_clause(Clause, ReturnTrace) || Clause <- MatchSpec],
+        false ?= refused_action([{G, B} || {false, {_, G, B}} <- Clauses], ?TRACE_REFUSED_ACTIONS),
+        %% With `exception_trace', silenced calls grow a tail-recursive loop's stack and no limit fires.
+        false ?= refused_action([{G, B} || {true, {_, G, B}} <- Clauses], ?TRACE_RETURN_REFUSED_ACTIONS),
         %% `match_spec_test' runs the body here (`enable_trace' segfaults); `false' keeps it compile-only.
         {ok, _, _, _} ?=
-            erlang:match_spec_test([], [{H, [false | G], B} || {H, G, B} <- MatchSpec], trace),
-        {ok,
-         [{Head, Guards, Body ++ return_body(ReturnTrace)} || {Head, Guards, Body} <- MatchSpec]}
+            erlang:match_spec_test([], [{H, [false | G], B} || {_, {H, G, B}} <- Clauses], trace),
+        {ok, [{H, G, B ++ return_body(Returns, Mark)} || {Returns, {H, G, B}} <- Clauses]}
     else
         {value, Action} ->
             {error, {refused_action, Action}};
+        {error, {unknown_atom, _}} = Error ->
+            Error;
         {error, Errors} ->
             {error, {invalid_match_spec, Errors}}
     end.
 
-%% `exception_trace' also closes a frame on a raise, so a call never stays open in Voyager.
-return_body(true) ->
-    [{exception_trace}];
-return_body(false) ->
-    [].
+%% Voyager sends atoms as `{'$voyager_atom', Name}': a plain atom in a dist message is created on decode.
+decode_atoms(Term) ->
+    try
+        {ok, decode_atom(Term)}
+    catch
+        throw:{unknown_atom, _} = Reason ->
+            {error, Reason}
+    end.
 
-%% With `exception_trace', silenced calls grow a tail-recursive loop's stack and no limit fires.
-refused_actions(true) ->
-    [message | ?TRACE_REFUSED_ACTIONS];
-refused_actions(false) ->
-    ?TRACE_REFUSED_ACTIONS.
+decode_atom({'$voyager_atom', Name}) when is_binary(Name) ->
+    try
+        binary_to_existing_atom(Name)
+    catch
+        error:badarg ->
+            throw({unknown_atom, Name})
+    end;
+decode_atom([Head | Tail]) ->
+    [decode_atom(Head) | decode_atom(Tail)];
+decode_atom(Tuple) when is_tuple(Tuple) ->
+    list_to_tuple(decode_atom(tuple_to_list(Tuple)));
+decode_atom(Map) when is_map(Map) ->
+    maps:from_list([{decode_atom(K), decode_atom(V)} || {K, V} <- maps:to_list(Map)]);
+decode_atom(Term) ->
+    Term.
+
+return_clause({Head, Guards, Body}, ReturnTrace) ->
+    {Asked, Kept} = take_return_actions(Body),
+    {ReturnTrace orelse Asked, {Head, Guards, Kept}}.
+
+%% Only a whole body term asks: nested in another term the action stays refused.
+take_return_actions([Action | Rest])
+    when Action =:= {return_trace}; Action =:= {exception_trace} ->
+    {_Asked, Kept} = take_return_actions(Rest),
+    {true, Kept};
+take_return_actions([Term | Rest]) ->
+    {Asked, Kept} = take_return_actions(Rest),
+    {Asked, [Term | Kept]};
+take_return_actions(Tail) ->
+    {false, Tail}.
+
+%% `exception_trace' also closes a frame on a raise, so a call never stays open in Voyager.
+%% The message marks the call as one whose return will come; no clause that gets it has its own.
+return_body(true, Mark) ->
+    [{message, Mark}, {exception_trace}];
+return_body(false, _Mark) ->
+    [].
 
 refused_action(Term, Refused) when is_tuple(Term), tuple_size(Term) > 0 ->
     case lists:member(element(1, Term), Refused) of
@@ -962,7 +1005,7 @@ spawn_tracer(Collector, Plan) ->
     end.
 
 %% A tracer that dies takes its session with it, so only clean failures need a destroy.
-tracer_init(Caller, Ref, Collector, {_, _, _, Processes, _, Limits} = Plan) ->
+tracer_init(Caller, Ref, Collector, {_, _, _, Processes, _, Limits, Mark} = Plan) ->
     put(?TRACER_TAG, true),
     Session = trace:session_create(session_name(Processes), self(), []),
     case tracer_install(Session, Plan) of
@@ -971,11 +1014,17 @@ tracer_init(Caller, Ref, Collector, {_, _, _, Processes, _, Limits} = Plan) ->
             MaxTime = maps:get(max_time_ms, Limits, ?TRACE_MAX_TIME_MS),
             erlang:send_after(MaxTime, self(), voyager_trace_ttl),
             erlang:send_after(?TRACE_FLUSH_MS, self(), voyager_trace_flush),
-            Caller ! {Ref, {ok, self()}},
+            %% Reaches the collector even after its erpc timed out, so it can stop a tracer it never got.
+            erlang:send(Collector, {voyager_trace_started, self()}, [noconnect]),
+            TimeOffset = erlang:time_offset(microsecond),
+            Now = erlang:monotonic_time(microsecond) + TimeOffset,
+            Caller ! {Ref, {ok, self(), Now}},
             tracer_loop(#tracer{session = Session,
                                 collector = Collector,
                                 limits = Limits,
                                 budget = maps:get(budget, Limits),
+                                mark = Mark,
+                                time_offset = TimeOffset,
                                 window = {erlang:monotonic_time(millisecond), 0}});
         {error, _} = Error ->
             trace:session_destroy(Session),
@@ -987,7 +1036,7 @@ session_name(Pids) when is_list(Pids) ->
 session_name(_ProcessSet) ->
     voyager_all.
 
-tracer_install(Session, {MFA, Scope, MatchSpec, Processes, Flags, _Limits}) ->
+tracer_install(Session, {MFA, Scope, MatchSpec, Processes, Flags, _Limits, _Mark}) ->
     maybe
         ok ?= session_cap(),
         ok ?= trace_function(Session, MFA, MatchSpec, Scope),
@@ -1042,10 +1091,13 @@ tracer_loop(T) ->
             tracer_receive(T)
     end.
 
-tracer_receive(#tracer{budget = Budget} = T) ->
+tracer_receive(#tracer{budget = Budget, mark = Mark} = T) ->
     receive
         {trace_ts, Pid, call, MFA, Ts} ->
             tracer_event(T, Pid, Ts, call_event(MFA, Budget));
+        {trace_ts, Pid, call, MFA, Mark, Ts} ->
+            {CallMFA, Event} = call_event(MFA, Budget),
+            tracer_event(T, Pid, Ts, {CallMFA, Event#{returns => true}});
         {trace_ts, Pid, call, MFA, Message, Ts} ->
             {CallMFA, Event} = call_event(MFA, Budget),
             tracer_event(T, Pid, Ts, {CallMFA, with_message(Event, Message, Budget)});
@@ -1083,7 +1135,7 @@ value_event(Type, Value, Budget) ->
 tracer_event(#tracer{limits = Limits} = T0, Pid, Ts, {MFA, Event}) ->
     {Window, Rate} = tick(T0#tracer.window),
     {Label, Names} = process_label(Pid, T0#tracer.names),
-    At = erlang:convert_time_unit(Ts, nanosecond, microsecond) + erlang:time_offset(microsecond),
+    At = erlang:convert_time_unit(Ts, nanosecond, microsecond) + T0#tracer.time_offset,
     T = T0#tracer{buffer =
                       [Event#{pid => Pid, process => Label, mfa => MFA, at => At}
                        | T0#tracer.buffer],
@@ -1137,7 +1189,9 @@ lookup_label(Pid) ->
             undefined;
         [{registered_name, Name}, _, _] when is_atom(Name) ->
             Name;
-        [_, {_, {_, _, _} = InitialCall}, _] ->
+        %% A process sets `$initial_call' itself, and the label is sent outside the term budget.
+        [_, {_, {M, F, A} = InitialCall}, _]
+            when is_atom(M), is_atom(F), is_integer(A), A >= 0, A =< 255 ->
             InitialCall;
         [_, _, {initial_call, InitialCall}] ->
             InitialCall
